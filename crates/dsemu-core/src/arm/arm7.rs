@@ -7,13 +7,15 @@ use super::{ArmBus, ArmCore, ArmState, decode};
 pub struct Arm7 {
     /// Core ARM registers and pipeline state.
     pub state: ArmState,
+    /// Cached bus timing row `[N16, S16, N32, S32]` for `state.code_cycles`.
+    code_timings: [u8; 4],
 }
 
 impl Arm7 {
     /// Creates a new ARM7TDMI processor.
     #[must_use]
     pub fn new() -> Self {
-        Self { state: ArmState::new(1) }
+        Self { state: ArmState::new(1), code_timings: [1; 4] }
     }
 
     /// Resets registers and jumps to the reset exception vector (`0x0000_0000`).
@@ -44,6 +46,8 @@ impl Arm7 {
                 return;
             }
         }
+
+        self.code_timings = bus.arm7_bus_timings(self.state.code_cycles as usize);
 
         while bus.cpu_timestamp(1) < bus.cpu_target(1) {
             if (self.state.cpsr & 0x20) != 0 {
@@ -101,6 +105,7 @@ impl Arm7 {
 
     /// Re-populates the instruction pipeline from `R[15]` after state restore.
     pub fn fill_pipeline<B: ArmBus>(&mut self, bus: &mut B) {
+        self.code_timings = bus.arm7_bus_timings(self.state.code_cycles as usize);
         let pc = self.state.r[15];
         if (self.state.cpsr & 0x20) != 0 {
             self.state.next_instr[0] = u32::from(bus.arm7_read16(pc.wrapping_sub(2), pc));
@@ -151,6 +156,7 @@ impl ArmCore for Arm7 {
         self.state.code_region = addr >> 24;
         self.state.code_cycles = (addr >> 15) as i32;
         let timings = bus.arm7_bus_timings((addr >> 15) as usize);
+        self.code_timings = timings;
 
         if (addr & 1) != 0 {
             addr &= !1;
@@ -235,23 +241,22 @@ impl ArmCore for Arm7 {
         self.state.data_cycles += i32::from(bus.arm7_bus_timings((addr >> 15) as usize)[3]);
     }
 
-    #[inline]
-    fn add_cycles_c<B: ArmBus>(&mut self, bus: &B) {
+    #[inline(always)]
+    fn add_cycles_c<B: ArmBus>(&mut self, _bus: &B) {
         let idx = if (self.state.cpsr & 0x20) != 0 { 1 } else { 3 };
-        self.state.cycles += i32::from(bus.arm7_bus_timings(self.state.code_cycles as usize)[idx]);
+        self.state.cycles += i32::from(self.code_timings[idx]);
     }
 
-    #[inline]
-    fn add_cycles_ci<B: ArmBus>(&mut self, bus: &B, num_i: i32) {
+    #[inline(always)]
+    fn add_cycles_ci<B: ArmBus>(&mut self, _bus: &B, num_i: i32) {
         let idx = if (self.state.cpsr & 0x20) != 0 { 0 } else { 2 };
-        self.state.cycles +=
-            i32::from(bus.arm7_bus_timings(self.state.code_cycles as usize)[idx]) + num_i;
+        self.state.cycles += i32::from(self.code_timings[idx]) + num_i;
     }
 
-    #[inline]
-    fn add_cycles_cdi<B: ArmBus>(&mut self, bus: &B) {
+    #[inline(always)]
+    fn add_cycles_cdi<B: ArmBus>(&mut self, _bus: &B) {
         let idx = if (self.state.cpsr & 0x20) != 0 { 0 } else { 2 };
-        let mut num_c = i32::from(bus.arm7_bus_timings(self.state.code_cycles as usize)[idx]);
+        let mut num_c = i32::from(self.code_timings[idx]);
         let mut num_d = self.state.data_cycles;
 
         if (self.state.data_region >> 24) == 0x02 {
@@ -269,10 +274,10 @@ impl ArmCore for Arm7 {
         }
     }
 
-    #[inline]
-    fn add_cycles_cd<B: ArmBus>(&mut self, bus: &B) {
+    #[inline(always)]
+    fn add_cycles_cd<B: ArmBus>(&mut self, _bus: &B) {
         let idx = if (self.state.cpsr & 0x20) != 0 { 0 } else { 2 };
-        let num_c = i32::from(bus.arm7_bus_timings(self.state.code_cycles as usize)[idx]);
+        let num_c = i32::from(self.code_timings[idx]);
         let num_d = self.state.data_cycles;
 
         if (self.state.data_region >> 24) == 0x02 {

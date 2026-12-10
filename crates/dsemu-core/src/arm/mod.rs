@@ -179,7 +179,7 @@ impl ArmState {
     }
 
     /// Tests an ARM condition code against current `CPSR` flags.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn check_condition(&self, code: u32) -> bool {
         if code == 0xE {
@@ -189,43 +189,25 @@ impl ArmState {
     }
 
     /// Updates the carry flag (`C`, bit 29).
-    #[inline]
+    #[inline(always)]
     pub fn set_c(&mut self, c: bool) {
-        if c {
-            self.cpsr |= 0x2000_0000;
-        } else {
-            self.cpsr &= !0x2000_0000;
-        }
+        self.cpsr = (self.cpsr & !0x2000_0000) | (u32::from(c) << 29);
     }
 
     /// Updates negative (`N`, bit 31) and zero (`Z`, bit 30) flags.
-    #[inline]
+    #[inline(always)]
     pub fn set_nz(&mut self, n: bool, z: bool) {
-        self.cpsr &= !0xC000_0000;
-        if n {
-            self.cpsr |= 0x8000_0000;
-        }
-        if z {
-            self.cpsr |= 0x4000_0000;
-        }
+        self.cpsr = (self.cpsr & !0xC000_0000) | (u32::from(n) << 31) | (u32::from(z) << 30);
     }
 
     /// Updates `N`, `Z`, `C`, and `V` flags.
-    #[inline]
+    #[inline(always)]
     pub fn set_nzcv(&mut self, n: bool, z: bool, c: bool, v: bool) {
-        self.cpsr &= !0xF000_0000;
-        if n {
-            self.cpsr |= 0x8000_0000;
-        }
-        if z {
-            self.cpsr |= 0x4000_0000;
-        }
-        if c {
-            self.cpsr |= 0x2000_0000;
-        }
-        if v {
-            self.cpsr |= 0x1000_0000;
-        }
+        self.cpsr = (self.cpsr & !0xF000_0000)
+            | (u32::from(n) << 31)
+            | (u32::from(z) << 30)
+            | (u32::from(c) << 29)
+            | (u32::from(v) << 28);
     }
 
     /// Swaps banked registers when transitioning between ARM processor modes.

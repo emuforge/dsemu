@@ -54,14 +54,38 @@ pub struct Arm9 {
     pub pu_region: [u32; 8],
 
     /// Privileged-mode PU attributes per 4 KB page (1 MB).
-    pub pu_priv_map: Box<[u8]>,
+    pub pu_priv_map: Box<[u8; 0x10_0000]>,
     /// User-mode PU attributes per 4 KB page (1 MB).
-    pub pu_user_map: Box<[u8]>,
+    pub pu_user_map: Box<[u8; 0x10_0000]>,
     /// Whether User-mode PU map is currently active (`(CPSR & 0x1F) == 0x10`).
     pub pu_use_user: bool,
 
     /// Cached per-4 KB page timings `[code, 16N, 32N, 32S]` (4 MB).
-    pub mem_timings: Box<[[u8; 4]]>,
+    pub mem_timings: Box<[[u8; 4]; 0x10_0000]>,
+}
+
+#[inline(always)]
+fn read_u16_pow2<const N: usize>(buf: &[u8; N], addr: u32) -> u16 {
+    let off = (addr as usize) & (N - 2);
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+#[inline(always)]
+fn read_u32_pow2<const N: usize>(buf: &[u8; N], addr: u32) -> u32 {
+    let off = (addr as usize) & (N - 4);
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline(always)]
+fn write_u16_pow2<const N: usize>(buf: &mut [u8; N], addr: u32, val: u16) {
+    let off = (addr as usize) & (N - 2);
+    buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+}
+
+#[inline(always)]
+fn write_u32_pow2<const N: usize>(buf: &mut [u8; N], addr: u32, val: u32) {
+    let off = (addr as usize) & (N - 4);
+    buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
 }
 
 impl Arm9 {
@@ -87,10 +111,10 @@ impl Arm9 {
             pu_code_rw: 0,
             pu_data_rw: 0,
             pu_region: [0; 8],
-            pu_priv_map: vec![0u8; 0x10_0000].into_boxed_slice(),
-            pu_user_map: vec![0u8; 0x10_0000].into_boxed_slice(),
+            pu_priv_map: vec![0u8; 0x10_0000].into_boxed_slice().try_into().unwrap(),
+            pu_user_map: vec![0u8; 0x10_0000].into_boxed_slice().try_into().unwrap(),
             pu_use_user: false,
-            mem_timings: vec![[1u8; 4]; 0x10_0000].into_boxed_slice(),
+            mem_timings: vec![[1u8; 4]; 0x10_0000].into_boxed_slice().try_into().unwrap(),
         }
     }
 
@@ -124,9 +148,13 @@ impl Arm9 {
         self.jump_to(bus, vec, false);
     }
 
-    #[inline]
+    #[inline(always)]
     fn pu_attr(&self, page: usize) -> u8 {
-        if self.pu_use_user { self.pu_user_map[page] } else { self.pu_priv_map[page] }
+        if self.pu_use_user {
+            self.pu_user_map[page & 0xF_FFFF]
+        } else {
+            self.pu_priv_map[page & 0xF_FFFF]
+        }
     }
 
     /// Updates DTCM base/mask from `cp15_control` and `dtcm_setting`.
@@ -155,14 +183,13 @@ impl Arm9 {
         }
     }
 
-    /// Updates a single PU region's permission/cache maps and timing entries.
-    pub fn update_pu_region<B: ArmBus>(&mut self, bus: &B, n: u32) {
+    fn apply_pu_region_maps(&mut self, n: u32) -> Option<(u32, u32)> {
         if (self.cp15_control & 1) == 0 {
-            return;
+            return None;
         }
         let rgn = self.pu_region[n as usize];
         if (rgn & 1) == 0 {
-            return;
+            return None;
         }
 
         let coderw = (self.pu_code_rw >> (4 * n)) & 0xF;
@@ -181,7 +208,7 @@ impl Arm9 {
 
         let size = (((rgn >> 1) & 0x1F) as i32 - 11).max(0) as u32;
         let start = ((rgn >> 12) >> size) << size;
-        let end = start + (1u32 << size);
+        let end = (start + (1u32 << size)).min(0x10_0000);
 
         let mut usermask = 0u8;
         let mut privmask = 0u8;
@@ -227,10 +254,17 @@ impl Arm9 {
         }
 
         let s = start as usize;
-        let e = (end as usize).min(0x10_0000);
+        let e = end as usize;
         self.pu_user_map[s..e].fill(usermask);
         self.pu_priv_map[s..e].fill(privmask);
-        self.update_region_timings(bus, start, end.min(0x10_0000));
+        Some((start, end))
+    }
+
+    /// Updates a single PU region's permission/cache maps and timing entries.
+    pub fn update_pu_region<B: ArmBus>(&mut self, bus: &B, n: u32) {
+        if let Some((start, end)) = self.apply_pu_region_maps(n) {
+            self.update_region_timings(bus, start, end);
+        }
     }
 
     /// Recomputes all 8 PU regions (or sets default disabled-PU attributes).
@@ -252,53 +286,80 @@ impl Arm9 {
         if update_all {
             self.pu_user_map.fill(0);
             self.pu_priv_map.fill(0);
-        }
-        for n in 0..8 {
-            self.update_pu_region(bus, n);
-        }
-        if update_all {
+            for n in 0..8 {
+                let _ = self.apply_pu_region_maps(n);
+            }
             self.update_region_timings(bus, 0, 0x10_0000);
+        } else {
+            for n in 0..8 {
+                self.update_pu_region(bus, n);
+            }
         }
     }
 
     /// Refreshes per-4 KB page timing entries from the bus timing table.
     pub fn update_region_timings<B: ArmBus>(&mut self, bus: &B, addr_start: u32, addr_end: u32) {
-        let shift = bus.arm9_clock_shift();
+        let shift = u32::from(bus.arm9_clock_shift());
         let s = addr_start as usize;
         let e = (addr_end as usize).min(0x10_0000);
-        for i in s..e {
-            let pu = self.pu_attr(i);
-            let bustimings = bus.arm9_bus_timings(i >> 2);
-            let entry = &mut self.mem_timings[i];
-            if (pu & 0x40) != 0 {
-                entry[0] = 0xFF;
-            } else {
-                entry[0] = bustimings[2].wrapping_shl(u32::from(shift));
-            }
+        if s >= e {
+            return;
+        }
+        let pu_map: &[u8; 0x10_0000] =
+            if self.pu_use_user { &self.pu_user_map } else { &self.pu_priv_map };
+
+        #[inline(always)]
+        fn make_row(pu: u8, bt: [u8; 4], shift: u32) -> [u8; 4] {
+            let c = if (pu & 0x40) != 0 { 0xFF } else { bt[2].wrapping_shl(shift) };
             if (pu & 0x10) != 0 {
-                entry[1] = DATA_CACHE_TIMING;
-                entry[2] = DATA_CACHE_TIMING;
-                entry[3] = 1;
+                [c, DATA_CACHE_TIMING, DATA_CACHE_TIMING, 1]
             } else {
-                entry[1] = bustimings[0].wrapping_shl(u32::from(shift));
-                entry[2] = bustimings[2].wrapping_shl(u32::from(shift));
-                entry[3] = bustimings[3].wrapping_shl(u32::from(shift));
+                [c, bt[0].wrapping_shl(shift), bt[2].wrapping_shl(shift), bt[3].wrapping_shl(shift)]
             }
+        }
+
+        let mut i = s;
+        while i < e && (i & 3) != 0 {
+            let bt = bus.arm9_bus_timings(i >> 2);
+            self.mem_timings[i] = make_row(pu_map[i], bt, shift);
+            i += 1;
+        }
+
+        let aligned_end = e & !3;
+        while i < aligned_end {
+            let bt = bus.arm9_bus_timings(i >> 2);
+            let p0 = pu_map[i];
+            let p1 = pu_map[i + 1];
+            let p2 = pu_map[i + 2];
+            let p3 = pu_map[i + 3];
+            if ((p0 ^ p1) | (p0 ^ p2) | (p0 ^ p3)) & 0x50 == 0 {
+                let row = make_row(p0, bt, shift);
+                self.mem_timings[i] = row;
+                self.mem_timings[i + 1] = row;
+                self.mem_timings[i + 2] = row;
+                self.mem_timings[i + 3] = row;
+            } else {
+                self.mem_timings[i] = make_row(p0, bt, shift);
+                self.mem_timings[i + 1] = make_row(p1, bt, shift);
+                self.mem_timings[i + 2] = make_row(p2, bt, shift);
+                self.mem_timings[i + 3] = make_row(p3, bt, shift);
+            }
+            i += 4;
+        }
+
+        while i < e {
+            let bt = bus.arm9_bus_timings(i >> 2);
+            self.mem_timings[i] = make_row(pu_map[i], bt, shift);
+            i += 1;
         }
     }
 
     /// Fetches a 32-bit instruction word and sets `state.code_cycles`.
-    #[inline]
+    #[inline(always)]
     pub fn code_read32<B: ArmBus>(&mut self, bus: &mut B, addr: u32, branch: bool) -> u32 {
         if addr < self.itcm_size {
             self.state.code_cycles = 1;
-            let off = (addr as usize) & (ITCM_PHYSICAL_SIZE - 1);
-            return u32::from_le_bytes([
-                self.itcm[off],
-                self.itcm[off + 1],
-                self.itcm[off + 2],
-                self.itcm[off + 3],
-            ]);
+            return read_u32_pow2(&self.itcm, addr);
         }
 
         let mut cc = self.region_code_cycles;
@@ -520,9 +581,10 @@ impl ArmCore for Arm9 {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn data_read8<B: ArmBus>(&mut self, bus: &mut B, addr: u32) -> u32 {
-        if (self.pu_attr((addr >> 12) as usize) & 0x01) == 0 {
+        let page = (addr >> 12) as usize;
+        if (self.pu_attr(page) & 0x01) == 0 {
             self.data_abort(bus);
             return 0;
         }
@@ -536,13 +598,14 @@ impl ArmCore for Arm9 {
             return u32::from(self.dtcm[(addr as usize) & (DTCM_PHYSICAL_SIZE - 1)]);
         }
         let val = u32::from(bus.arm9_read8(addr));
-        self.state.data_cycles = i32::from(self.mem_timings[(addr >> 12) as usize][1]);
+        self.state.data_cycles = i32::from(self.mem_timings[page][1]);
         val
     }
 
-    #[inline]
+    #[inline(always)]
     fn data_read16<B: ArmBus>(&mut self, bus: &mut B, mut addr: u32) -> u32 {
-        if (self.pu_attr((addr >> 12) as usize) & 0x01) == 0 {
+        let page = (addr >> 12) as usize;
+        if (self.pu_attr(page) & 0x01) == 0 {
             self.data_abort(bus);
             return 0;
         }
@@ -550,22 +613,21 @@ impl ArmCore for Arm9 {
         addr &= !1;
         if addr < self.itcm_size {
             self.state.data_cycles = 1;
-            let off = (addr as usize) & (ITCM_PHYSICAL_SIZE - 1);
-            return u32::from(u16::from_le_bytes([self.itcm[off], self.itcm[off + 1]]));
+            return u32::from(read_u16_pow2(&self.itcm, addr));
         }
         if (addr & self.dtcm_mask) == self.dtcm_base {
             self.state.data_cycles = 1;
-            let off = (addr as usize) & (DTCM_PHYSICAL_SIZE - 1);
-            return u32::from(u16::from_le_bytes([self.dtcm[off], self.dtcm[off + 1]]));
+            return u32::from(read_u16_pow2(&self.dtcm, addr));
         }
         let val = u32::from(bus.arm9_read16(addr));
-        self.state.data_cycles = i32::from(self.mem_timings[(addr >> 12) as usize][1]);
+        self.state.data_cycles = i32::from(self.mem_timings[page][1]);
         val
     }
 
-    #[inline]
+    #[inline(always)]
     fn data_read32<B: ArmBus>(&mut self, bus: &mut B, mut addr: u32) -> u32 {
-        if (self.pu_attr((addr >> 12) as usize) & 0x01) == 0 {
+        let page = (addr >> 12) as usize;
+        if (self.pu_attr(page) & 0x01) == 0 {
             self.data_abort(bus);
             return 0;
         }
@@ -573,60 +635,37 @@ impl ArmCore for Arm9 {
         addr &= !3;
         if addr < self.itcm_size {
             self.state.data_cycles = 1;
-            let off = (addr as usize) & (ITCM_PHYSICAL_SIZE - 1);
-            return u32::from_le_bytes([
-                self.itcm[off],
-                self.itcm[off + 1],
-                self.itcm[off + 2],
-                self.itcm[off + 3],
-            ]);
+            return read_u32_pow2(&self.itcm, addr);
         }
         if (addr & self.dtcm_mask) == self.dtcm_base {
             self.state.data_cycles = 1;
-            let off = (addr as usize) & (DTCM_PHYSICAL_SIZE - 1);
-            return u32::from_le_bytes([
-                self.dtcm[off],
-                self.dtcm[off + 1],
-                self.dtcm[off + 2],
-                self.dtcm[off + 3],
-            ]);
+            return read_u32_pow2(&self.dtcm, addr);
         }
         let val = bus.arm9_read32(addr);
-        self.state.data_cycles = i32::from(self.mem_timings[(addr >> 12) as usize][2]);
+        self.state.data_cycles = i32::from(self.mem_timings[page][2]);
         val
     }
 
-    #[inline]
+    #[inline(always)]
     fn data_read32_s<B: ArmBus>(&mut self, bus: &mut B, mut addr: u32) -> u32 {
         addr &= !3;
         if addr < self.itcm_size {
             self.state.data_cycles += 1;
-            let off = (addr as usize) & (ITCM_PHYSICAL_SIZE - 1);
-            return u32::from_le_bytes([
-                self.itcm[off],
-                self.itcm[off + 1],
-                self.itcm[off + 2],
-                self.itcm[off + 3],
-            ]);
+            return read_u32_pow2(&self.itcm, addr);
         }
         if (addr & self.dtcm_mask) == self.dtcm_base {
             self.state.data_cycles += 1;
-            let off = (addr as usize) & (DTCM_PHYSICAL_SIZE - 1);
-            return u32::from_le_bytes([
-                self.dtcm[off],
-                self.dtcm[off + 1],
-                self.dtcm[off + 2],
-                self.dtcm[off + 3],
-            ]);
+            return read_u32_pow2(&self.dtcm, addr);
         }
         let val = bus.arm9_read32(addr);
         self.state.data_cycles += i32::from(self.mem_timings[(addr >> 12) as usize][3]);
         val
     }
 
-    #[inline]
+    #[inline(always)]
     fn data_write8<B: ArmBus>(&mut self, bus: &mut B, addr: u32, val: u8) {
-        if (self.pu_attr((addr >> 12) as usize) & 0x02) == 0 {
+        let page = (addr >> 12) as usize;
+        if (self.pu_attr(page) & 0x02) == 0 {
             self.data_abort(bus);
             return;
         }
@@ -642,12 +681,13 @@ impl ArmCore for Arm9 {
             return;
         }
         bus.arm9_write8(addr, val);
-        self.state.data_cycles = i32::from(self.mem_timings[(addr >> 12) as usize][1]);
+        self.state.data_cycles = i32::from(self.mem_timings[page][1]);
     }
 
-    #[inline]
+    #[inline(always)]
     fn data_write16<B: ArmBus>(&mut self, bus: &mut B, mut addr: u32, val: u16) {
-        if (self.pu_attr((addr >> 12) as usize) & 0x02) == 0 {
+        let page = (addr >> 12) as usize;
+        if (self.pu_attr(page) & 0x02) == 0 {
             self.data_abort(bus);
             return;
         }
@@ -655,27 +695,22 @@ impl ArmCore for Arm9 {
         addr &= !1;
         if addr < self.itcm_size {
             self.state.data_cycles = 1;
-            let off = (addr as usize) & (ITCM_PHYSICAL_SIZE - 1);
-            let b = val.to_le_bytes();
-            self.itcm[off] = b[0];
-            self.itcm[off + 1] = b[1];
+            write_u16_pow2(&mut self.itcm, addr, val);
             return;
         }
         if (addr & self.dtcm_mask) == self.dtcm_base {
             self.state.data_cycles = 1;
-            let off = (addr as usize) & (DTCM_PHYSICAL_SIZE - 1);
-            let b = val.to_le_bytes();
-            self.dtcm[off] = b[0];
-            self.dtcm[off + 1] = b[1];
+            write_u16_pow2(&mut self.dtcm, addr, val);
             return;
         }
         bus.arm9_write16(addr, val);
-        self.state.data_cycles = i32::from(self.mem_timings[(addr >> 12) as usize][1]);
+        self.state.data_cycles = i32::from(self.mem_timings[page][1]);
     }
 
-    #[inline]
+    #[inline(always)]
     fn data_write32<B: ArmBus>(&mut self, bus: &mut B, mut addr: u32, val: u32) {
-        if (self.pu_attr((addr >> 12) as usize) & 0x02) == 0 {
+        let page = (addr >> 12) as usize;
+        if (self.pu_attr(page) & 0x02) == 0 {
             self.data_abort(bus);
             return;
         }
@@ -683,63 +718,55 @@ impl ArmCore for Arm9 {
         addr &= !3;
         if addr < self.itcm_size {
             self.state.data_cycles = 1;
-            let off = (addr as usize) & (ITCM_PHYSICAL_SIZE - 1);
-            let b = val.to_le_bytes();
-            self.itcm[off..off + 4].copy_from_slice(&b);
+            write_u32_pow2(&mut self.itcm, addr, val);
             return;
         }
         if (addr & self.dtcm_mask) == self.dtcm_base {
             self.state.data_cycles = 1;
-            let off = (addr as usize) & (DTCM_PHYSICAL_SIZE - 1);
-            let b = val.to_le_bytes();
-            self.dtcm[off..off + 4].copy_from_slice(&b);
+            write_u32_pow2(&mut self.dtcm, addr, val);
             return;
         }
         bus.arm9_write32(addr, val);
-        self.state.data_cycles = i32::from(self.mem_timings[(addr >> 12) as usize][2]);
+        self.state.data_cycles = i32::from(self.mem_timings[page][2]);
     }
 
-    #[inline]
+    #[inline(always)]
     fn data_write32_s<B: ArmBus>(&mut self, bus: &mut B, mut addr: u32, val: u32) {
         addr &= !3;
         if addr < self.itcm_size {
             self.state.data_cycles += 1;
-            let off = (addr as usize) & (ITCM_PHYSICAL_SIZE - 1);
-            let b = val.to_le_bytes();
-            self.itcm[off..off + 4].copy_from_slice(&b);
+            write_u32_pow2(&mut self.itcm, addr, val);
             return;
         }
         if (addr & self.dtcm_mask) == self.dtcm_base {
             self.state.data_cycles += 1;
-            let off = (addr as usize) & (DTCM_PHYSICAL_SIZE - 1);
-            let b = val.to_le_bytes();
-            self.dtcm[off..off + 4].copy_from_slice(&b);
+            write_u32_pow2(&mut self.dtcm, addr, val);
             return;
         }
         bus.arm9_write32(addr, val);
         self.state.data_cycles += i32::from(self.mem_timings[(addr >> 12) as usize][3]);
     }
 
-    #[inline]
+    #[inline(always)]
     fn add_cycles_c<B: ArmBus>(&mut self, _bus: &B) {
         let num_c = if (self.state.r[15] & 2) != 0 { 0 } else { self.state.code_cycles };
         self.state.cycles += num_c;
     }
 
-    #[inline]
+    #[inline(always)]
     fn add_cycles_ci<B: ArmBus>(&mut self, _bus: &B, num_i: i32) {
         let num_c = if (self.state.r[15] & 2) != 0 { 0 } else { self.state.code_cycles };
         self.state.cycles += num_c + num_i;
     }
 
-    #[inline]
+    #[inline(always)]
     fn add_cycles_cdi<B: ArmBus>(&mut self, _bus: &B) {
         let num_c = if (self.state.r[15] & 2) != 0 { 0 } else { self.state.code_cycles };
         let num_d = self.state.data_cycles;
         self.state.cycles += (num_c + num_d - 6).max(num_c.max(num_d));
     }
 
-    #[inline]
+    #[inline(always)]
     fn add_cycles_cd<B: ArmBus>(&mut self, _bus: &B) {
         let num_c = if (self.state.r[15] & 2) != 0 { 0 } else { self.state.code_cycles };
         let num_d = self.state.data_cycles;
@@ -828,8 +855,10 @@ impl ArmCore for Arm9 {
             0x600 | 0x601 | 0x610 | 0x611 | 0x620 | 0x621 | 0x630 | 0x631 | 0x640 | 0x641
             | 0x650 | 0x651 | 0x660 | 0x661 | 0x670 | 0x671 => {
                 let idx = ((id >> 4) & 0x7) as usize;
-                self.pu_region[idx] = val;
-                self.update_pu_regions(bus, true);
+                if self.pu_region[idx] != val {
+                    self.pu_region[idx] = val;
+                    self.update_pu_regions(bus, true);
+                }
             }
             0x704 | 0x782 => {
                 self.state.halt(1);

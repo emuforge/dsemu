@@ -652,13 +652,13 @@ pub struct Bus {
     swram7_mask: usize,
 
     /// ARM9 per-16 KB bus timing table `[CPU N16, S16, N32, S32, DMA N16, S16, N32, S32]`.
-    pub arm9_mem_timings: Box<[[u8; 8]]>,
+    pub arm9_mem_timings: Box<[[u8; 8]; 0x4_0000]>,
     /// ARM9 per-16 KB region tag table.
-    pub arm9_regions: Box<[u32]>,
+    pub arm9_regions: Box<[u32; 0x4_0000]>,
     /// ARM7 per-32 KB bus timing table `[N16, S16, N32, S32]`.
-    pub arm7_mem_timings: Box<[[u8; 4]]>,
+    pub arm7_mem_timings: Box<[[u8; 4]; 0x2_0000]>,
     /// ARM7 per-32 KB region tag table.
-    pub arm7_regions: Box<[u32]>,
+    pub arm7_regions: Box<[u32; 0x2_0000]>,
     /// Pending 4 KB page range requiring `Arm9::update_region_timings`.
     pub(crate) arm9_timings_dirty: Option<(u32, u32)>,
 
@@ -762,10 +762,10 @@ impl Bus {
             swram9_mask: 0,
             swram7_base: 0,
             swram7_mask: 0,
-            arm9_mem_timings: vec![[1u8; 8]; 0x4_0000].into_boxed_slice(),
-            arm9_regions: vec![0u32; 0x4_0000].into_boxed_slice(),
-            arm7_mem_timings: vec![[1u8; 4]; 0x2_0000].into_boxed_slice(),
-            arm7_regions: vec![0u32; 0x2_0000].into_boxed_slice(),
+            arm9_mem_timings: vec![[1u8; 8]; 0x4_0000].into_boxed_slice().try_into().unwrap(),
+            arm9_regions: vec![0u32; 0x4_0000].into_boxed_slice().try_into().unwrap(),
+            arm7_mem_timings: vec![[1u8; 4]; 0x2_0000].into_boxed_slice().try_into().unwrap(),
+            arm7_regions: vec![0u32; 0x2_0000].into_boxed_slice().try_into().unwrap(),
             arm9_timings_dirty: None,
             scheduler: Scheduler::new(),
             gpu: Gpu::new(),
@@ -1398,14 +1398,14 @@ impl Bus {
             let cyc = if is_32 {
                 self.dmas[idx].unit_timings9_32(
                     burst_start,
-                    &self.arm9_regions,
-                    &self.arm9_mem_timings,
+                    self.arm9_regions.as_slice(),
+                    self.arm9_mem_timings.as_slice(),
                 )
             } else {
                 self.dmas[idx].unit_timings9_16(
                     burst_start,
-                    &self.arm9_regions,
-                    &self.arm9_mem_timings,
+                    self.arm9_regions.as_slice(),
+                    self.arm9_mem_timings.as_slice(),
                 )
             };
             self.cpu_timestamp[0] += u64::from(cyc) << 1;
@@ -1480,14 +1480,14 @@ impl Bus {
             let cyc = if is_32 {
                 self.dmas[idx].unit_timings7_32(
                     burst_start,
-                    &self.arm7_regions,
-                    &self.arm7_mem_timings,
+                    self.arm7_regions.as_slice(),
+                    self.arm7_mem_timings.as_slice(),
                 )
             } else {
                 self.dmas[idx].unit_timings7_16(
                     burst_start,
-                    &self.arm7_regions,
-                    &self.arm7_mem_timings,
+                    self.arm7_regions.as_slice(),
+                    self.arm7_mem_timings.as_slice(),
                 )
             };
             self.cpu_timestamp[1] += u64::from(cyc);
@@ -3202,15 +3202,14 @@ impl Bus {
     pub fn insert_cart(&mut self, cart: Cartridge) {
         self.cart_slot.insert_cart(cart);
     }
-}
 
-impl ArmBus for Bus {
-    fn arm9_read8(&mut self, addr: u32) -> u8 {
+    #[cold]
+    #[inline(never)]
+    fn arm9_read8_slow(&mut self, addr: u32) -> u8 {
         if (addr & 0xFFFF_F000) == 0xFFFF_0000 {
             return self.arm9_bios[(addr & 0xFFF) as usize];
         }
         match addr & 0xFF00_0000 {
-            0x0200_0000 => self.main_ram[(addr & MAIN_RAM_MASK) as usize],
             0x0300_0000 => {
                 if self.swram9_mask != 0 {
                     self.shared_wram[self.swram9_base + ((addr as usize) & self.swram9_mask)]
@@ -3261,20 +3260,17 @@ impl ArmBus for Bus {
         }
     }
 
-    fn arm9_read16(&mut self, mut addr: u32) -> u16 {
-        addr &= !1;
+    #[cold]
+    #[inline(never)]
+    fn arm9_read16_slow(&mut self, addr: u32) -> u16 {
         if (addr & 0xFFFF_F000) == 0xFFFF_0000 {
-            let off = (addr & 0xFFF) as usize;
-            return u16::from_le_bytes([self.arm9_bios[off], self.arm9_bios[off + 1]]);
+            return read_u16_pow2(&self.arm9_bios, addr);
         }
         match addr & 0xFF00_0000 {
-            0x0200_0000 => {
-                let off = (addr & MAIN_RAM_MASK) as usize;
-                u16::from_le_bytes([self.main_ram[off], self.main_ram[off + 1]])
-            }
             0x0300_0000 => {
                 if self.swram9_mask != 0 {
-                    let off = self.swram9_base + ((addr as usize) & self.swram9_mask);
+                    let off = (self.swram9_base + ((addr as usize) & self.swram9_mask))
+                        & (SHARED_WRAM_SIZE - 2);
                     u16::from_le_bytes([self.shared_wram[off], self.shared_wram[off + 1]])
                 } else {
                     0
@@ -3320,30 +3316,17 @@ impl ArmBus for Bus {
         }
     }
 
-    fn arm9_read32(&mut self, mut addr: u32) -> u32 {
-        addr &= !3;
+    #[cold]
+    #[inline(never)]
+    fn arm9_read32_slow(&mut self, addr: u32) -> u32 {
         if (addr & 0xFFFF_F000) == 0xFFFF_0000 {
-            let off = (addr & 0xFFF) as usize;
-            return u32::from_le_bytes([
-                self.arm9_bios[off],
-                self.arm9_bios[off + 1],
-                self.arm9_bios[off + 2],
-                self.arm9_bios[off + 3],
-            ]);
+            return read_u32_pow2(&self.arm9_bios, addr);
         }
         match addr & 0xFF00_0000 {
-            0x0200_0000 => {
-                let off = (addr & MAIN_RAM_MASK) as usize;
-                u32::from_le_bytes([
-                    self.main_ram[off],
-                    self.main_ram[off + 1],
-                    self.main_ram[off + 2],
-                    self.main_ram[off + 3],
-                ])
-            }
             0x0300_0000 => {
                 if self.swram9_mask != 0 {
-                    let off = self.swram9_base + ((addr as usize) & self.swram9_mask);
+                    let off = (self.swram9_base + ((addr as usize) & self.swram9_mask))
+                        & (SHARED_WRAM_SIZE - 4);
                     u32::from_le_bytes([
                         self.shared_wram[off],
                         self.shared_wram[off + 1],
@@ -3395,9 +3378,10 @@ impl ArmBus for Bus {
         }
     }
 
-    fn arm9_write8(&mut self, addr: u32, val: u8) {
+    #[cold]
+    #[inline(never)]
+    fn arm9_write8_slow(&mut self, addr: u32, val: u8) {
         match addr & 0xFF00_0000 {
-            0x0200_0000 => self.main_ram[(addr & MAIN_RAM_MASK) as usize] = val,
             0x0300_0000 => {
                 if self.swram9_mask != 0 {
                     let off = self.swram9_base + ((addr as usize) & self.swram9_mask);
@@ -3409,16 +3393,14 @@ impl ArmBus for Bus {
         }
     }
 
-    fn arm9_write16(&mut self, mut addr: u32, val: u16) {
-        addr &= !1;
+    #[cold]
+    #[inline(never)]
+    fn arm9_write16_slow(&mut self, addr: u32, val: u16) {
         match addr & 0xFF00_0000 {
-            0x0200_0000 => {
-                let off = (addr & MAIN_RAM_MASK) as usize;
-                self.main_ram[off..off + 2].copy_from_slice(&val.to_le_bytes());
-            }
             0x0300_0000 => {
                 if self.swram9_mask != 0 {
-                    let off = self.swram9_base + ((addr as usize) & self.swram9_mask);
+                    let off = (self.swram9_base + ((addr as usize) & self.swram9_mask))
+                        & (SHARED_WRAM_SIZE - 2);
                     self.shared_wram[off..off + 2].copy_from_slice(&val.to_le_bytes());
                 }
             }
@@ -3446,16 +3428,14 @@ impl ArmBus for Bus {
         }
     }
 
-    fn arm9_write32(&mut self, mut addr: u32, val: u32) {
-        addr &= !3;
+    #[cold]
+    #[inline(never)]
+    fn arm9_write32_slow(&mut self, addr: u32, val: u32) {
         match addr & 0xFF00_0000 {
-            0x0200_0000 => {
-                let off = (addr & MAIN_RAM_MASK) as usize;
-                self.main_ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
-            }
             0x0300_0000 => {
                 if self.swram9_mask != 0 {
-                    let off = self.swram9_base + ((addr as usize) & self.swram9_mask);
+                    let off = (self.swram9_base + ((addr as usize) & self.swram9_mask))
+                        & (SHARED_WRAM_SIZE - 4);
                     self.shared_wram[off..off + 4].copy_from_slice(&val.to_le_bytes());
                 }
             }
@@ -3483,7 +3463,9 @@ impl ArmBus for Bus {
         }
     }
 
-    fn arm7_read8(&mut self, addr: u32, pc: u32) -> u8 {
+    #[cold]
+    #[inline(never)]
+    fn arm7_read8_slow(&mut self, addr: u32, pc: u32) -> u8 {
         if addr < 0x4000 {
             if pc >= 0x4000
                 || (addr < u32::from(self.arm7_bios_prot) && pc >= u32::from(self.arm7_bios_prot))
@@ -3493,7 +3475,6 @@ impl ArmBus for Bus {
             return self.arm7_bios[addr as usize];
         }
         match addr & 0xFF80_0000 {
-            0x0200_0000 | 0x0280_0000 => self.main_ram[(addr & MAIN_RAM_MASK) as usize],
             0x0300_0000 => {
                 if self.swram7_mask != 0 {
                     self.shared_wram[self.swram7_base + ((addr as usize) & self.swram7_mask)]
@@ -3501,7 +3482,6 @@ impl ArmBus for Bus {
                     self.arm7_wram[(addr as usize) & (ARM7_WRAM_SIZE - 1)]
                 }
             }
-            0x0380_0000 => self.arm7_wram[(addr as usize) & (ARM7_WRAM_SIZE - 1)],
             0x0400_0000 => self.arm7_io_read8(addr),
             0x0480_0000 => {
                 if addr < 0x0481_0000 && (self.power_control7 & 2) != 0 {
@@ -3536,34 +3516,26 @@ impl ArmBus for Bus {
         }
     }
 
-    fn arm7_read16(&mut self, mut addr: u32, pc: u32) -> u16 {
-        addr &= !1;
+    #[cold]
+    #[inline(never)]
+    fn arm7_read16_slow(&mut self, addr: u32, pc: u32) -> u16 {
         if addr < 0x4000 {
             if pc >= 0x4000
                 || (addr < u32::from(self.arm7_bios_prot) && pc >= u32::from(self.arm7_bios_prot))
             {
                 return 0xFFFF;
             }
-            let off = addr as usize;
-            return u16::from_le_bytes([self.arm7_bios[off], self.arm7_bios[off + 1]]);
+            return read_u16_pow2(&self.arm7_bios, addr);
         }
         match addr & 0xFF80_0000 {
-            0x0200_0000 | 0x0280_0000 => {
-                let off = (addr & MAIN_RAM_MASK) as usize;
-                u16::from_le_bytes([self.main_ram[off], self.main_ram[off + 1]])
-            }
             0x0300_0000 => {
                 if self.swram7_mask != 0 {
-                    let off = self.swram7_base + ((addr as usize) & self.swram7_mask);
+                    let off = (self.swram7_base + ((addr as usize) & self.swram7_mask))
+                        & (SHARED_WRAM_SIZE - 2);
                     u16::from_le_bytes([self.shared_wram[off], self.shared_wram[off + 1]])
                 } else {
-                    let off = (addr as usize) & (ARM7_WRAM_SIZE - 1);
-                    u16::from_le_bytes([self.arm7_wram[off], self.arm7_wram[off + 1]])
+                    read_u16_pow2(&self.arm7_wram, addr)
                 }
-            }
-            0x0380_0000 => {
-                let off = (addr as usize) & (ARM7_WRAM_SIZE - 1);
-                u16::from_le_bytes([self.arm7_wram[off], self.arm7_wram[off + 1]])
             }
             0x0400_0000 => self.arm7_io_read16(addr),
             0x0480_0000 => {
@@ -3588,35 +3560,22 @@ impl ArmBus for Bus {
         }
     }
 
-    fn arm7_read32(&mut self, mut addr: u32, pc: u32) -> u32 {
-        addr &= !3;
+    #[cold]
+    #[inline(never)]
+    fn arm7_read32_slow(&mut self, addr: u32, pc: u32) -> u32 {
         if addr < 0x4000 {
             if pc >= 0x4000
                 || (addr < u32::from(self.arm7_bios_prot) && pc >= u32::from(self.arm7_bios_prot))
             {
                 return 0xFFFF_FFFF;
             }
-            let off = addr as usize;
-            return u32::from_le_bytes([
-                self.arm7_bios[off],
-                self.arm7_bios[off + 1],
-                self.arm7_bios[off + 2],
-                self.arm7_bios[off + 3],
-            ]);
+            return read_u32_pow2(&self.arm7_bios, addr);
         }
         match addr & 0xFF80_0000 {
-            0x0200_0000 | 0x0280_0000 => {
-                let off = (addr & MAIN_RAM_MASK) as usize;
-                u32::from_le_bytes([
-                    self.main_ram[off],
-                    self.main_ram[off + 1],
-                    self.main_ram[off + 2],
-                    self.main_ram[off + 3],
-                ])
-            }
             0x0300_0000 => {
                 if self.swram7_mask != 0 {
-                    let off = self.swram7_base + ((addr as usize) & self.swram7_mask);
+                    let off = (self.swram7_base + ((addr as usize) & self.swram7_mask))
+                        & (SHARED_WRAM_SIZE - 4);
                     u32::from_le_bytes([
                         self.shared_wram[off],
                         self.shared_wram[off + 1],
@@ -3624,23 +3583,8 @@ impl ArmBus for Bus {
                         self.shared_wram[off + 3],
                     ])
                 } else {
-                    let off = (addr as usize) & (ARM7_WRAM_SIZE - 1);
-                    u32::from_le_bytes([
-                        self.arm7_wram[off],
-                        self.arm7_wram[off + 1],
-                        self.arm7_wram[off + 2],
-                        self.arm7_wram[off + 3],
-                    ])
+                    read_u32_pow2(&self.arm7_wram, addr)
                 }
-            }
-            0x0380_0000 => {
-                let off = (addr as usize) & (ARM7_WRAM_SIZE - 1);
-                u32::from_le_bytes([
-                    self.arm7_wram[off],
-                    self.arm7_wram[off + 1],
-                    self.arm7_wram[off + 2],
-                    self.arm7_wram[off + 3],
-                ])
             }
             0x0400_0000 => self.arm7_io_read32(addr),
             0x0480_0000 => {
@@ -3671,9 +3615,10 @@ impl ArmBus for Bus {
         }
     }
 
-    fn arm7_write8(&mut self, addr: u32, val: u8, pc: u32) {
+    #[cold]
+    #[inline(never)]
+    fn arm7_write8_slow(&mut self, addr: u32, val: u8, pc: u32) {
         match addr & 0xFF80_0000 {
-            0x0200_0000 | 0x0280_0000 => self.main_ram[(addr & MAIN_RAM_MASK) as usize] = val,
             0x0300_0000 => {
                 if self.swram7_mask != 0 {
                     let off = self.swram7_base + ((addr as usize) & self.swram7_mask);
@@ -3682,32 +3627,24 @@ impl ArmBus for Bus {
                     self.arm7_wram[(addr as usize) & (ARM7_WRAM_SIZE - 1)] = val;
                 }
             }
-            0x0380_0000 => self.arm7_wram[(addr as usize) & (ARM7_WRAM_SIZE - 1)] = val,
             0x0400_0000 => self.arm7_io_write8(addr, val, pc),
             0x0600_0000 | 0x0680_0000 => self.gpu.vram.write_arm7_8(addr, val),
             _ => {}
         }
     }
 
-    fn arm7_write16(&mut self, mut addr: u32, val: u16, pc: u32) {
-        addr &= !1;
+    #[cold]
+    #[inline(never)]
+    fn arm7_write16_slow(&mut self, addr: u32, val: u16, pc: u32) {
         match addr & 0xFF80_0000 {
-            0x0200_0000 | 0x0280_0000 => {
-                let off = (addr & MAIN_RAM_MASK) as usize;
-                self.main_ram[off..off + 2].copy_from_slice(&val.to_le_bytes());
-            }
             0x0300_0000 => {
                 if self.swram7_mask != 0 {
-                    let off = self.swram7_base + ((addr as usize) & self.swram7_mask);
+                    let off = (self.swram7_base + ((addr as usize) & self.swram7_mask))
+                        & (SHARED_WRAM_SIZE - 2);
                     self.shared_wram[off..off + 2].copy_from_slice(&val.to_le_bytes());
                 } else {
-                    let off = (addr as usize) & (ARM7_WRAM_SIZE - 1);
-                    self.arm7_wram[off..off + 2].copy_from_slice(&val.to_le_bytes());
+                    write_u16_pow2(&mut self.arm7_wram, addr, val);
                 }
-            }
-            0x0380_0000 => {
-                let off = (addr as usize) & (ARM7_WRAM_SIZE - 1);
-                self.arm7_wram[off..off + 2].copy_from_slice(&val.to_le_bytes());
             }
             0x0400_0000 => self.arm7_io_write16(addr, val, pc),
             0x0480_0000 => {
@@ -3727,25 +3664,18 @@ impl ArmBus for Bus {
         }
     }
 
-    fn arm7_write32(&mut self, mut addr: u32, val: u32, pc: u32) {
-        addr &= !3;
+    #[cold]
+    #[inline(never)]
+    fn arm7_write32_slow(&mut self, addr: u32, val: u32, pc: u32) {
         match addr & 0xFF80_0000 {
-            0x0200_0000 | 0x0280_0000 => {
-                let off = (addr & MAIN_RAM_MASK) as usize;
-                self.main_ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
-            }
             0x0300_0000 => {
                 if self.swram7_mask != 0 {
-                    let off = self.swram7_base + ((addr as usize) & self.swram7_mask);
+                    let off = (self.swram7_base + ((addr as usize) & self.swram7_mask))
+                        & (SHARED_WRAM_SIZE - 4);
                     self.shared_wram[off..off + 4].copy_from_slice(&val.to_le_bytes());
                 } else {
-                    let off = (addr as usize) & (ARM7_WRAM_SIZE - 1);
-                    self.arm7_wram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                    write_u32_pow2(&mut self.arm7_wram, addr, val);
                 }
-            }
-            0x0380_0000 => {
-                let off = (addr as usize) & (ARM7_WRAM_SIZE - 1);
-                self.arm7_wram[off..off + 4].copy_from_slice(&val.to_le_bytes());
             }
             0x0400_0000 => self.arm7_io_write32(addr, val, pc),
             0x0480_0000 => {
@@ -3773,21 +3703,191 @@ impl ArmBus for Bus {
             _ => {}
         }
     }
+}
 
-    #[inline]
+#[inline(always)]
+fn read_u16_pow2<const N: usize>(buf: &[u8; N], addr: u32) -> u16 {
+    let off = (addr as usize) & (N - 2);
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+#[inline(always)]
+fn read_u32_pow2<const N: usize>(buf: &[u8; N], addr: u32) -> u32 {
+    let off = (addr as usize) & (N - 4);
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline(always)]
+fn write_u16_pow2<const N: usize>(buf: &mut [u8; N], addr: u32, val: u16) {
+    let off = (addr as usize) & (N - 2);
+    buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+}
+
+#[inline(always)]
+fn write_u32_pow2<const N: usize>(buf: &mut [u8; N], addr: u32, val: u32) {
+    let off = (addr as usize) & (N - 4);
+    buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+}
+
+impl ArmBus for Bus {
+    #[inline(always)]
+    fn arm9_read8(&mut self, addr: u32) -> u8 {
+        if (addr & 0xFF00_0000) == 0x0200_0000 {
+            return self.main_ram[(addr & MAIN_RAM_MASK) as usize];
+        }
+        self.arm9_read8_slow(addr)
+    }
+
+    #[inline(always)]
+    fn arm9_read16(&mut self, mut addr: u32) -> u16 {
+        addr &= !1;
+        if (addr & 0xFF00_0000) == 0x0200_0000 {
+            return read_u16_pow2(&self.main_ram, addr);
+        }
+        self.arm9_read16_slow(addr)
+    }
+
+    #[inline(always)]
+    fn arm9_read32(&mut self, mut addr: u32) -> u32 {
+        addr &= !3;
+        if (addr & 0xFF00_0000) == 0x0200_0000 {
+            return read_u32_pow2(&self.main_ram, addr);
+        }
+        self.arm9_read32_slow(addr)
+    }
+
+    #[inline(always)]
+    fn arm9_write8(&mut self, addr: u32, val: u8) {
+        if (addr & 0xFF00_0000) == 0x0200_0000 {
+            self.main_ram[(addr & MAIN_RAM_MASK) as usize] = val;
+            return;
+        }
+        self.arm9_write8_slow(addr, val);
+    }
+
+    #[inline(always)]
+    fn arm9_write16(&mut self, mut addr: u32, val: u16) {
+        addr &= !1;
+        if (addr & 0xFF00_0000) == 0x0200_0000 {
+            write_u16_pow2(&mut self.main_ram, addr, val);
+            return;
+        }
+        self.arm9_write16_slow(addr, val);
+    }
+
+    #[inline(always)]
+    fn arm9_write32(&mut self, mut addr: u32, val: u32) {
+        addr &= !3;
+        if (addr & 0xFF00_0000) == 0x0200_0000 {
+            write_u32_pow2(&mut self.main_ram, addr, val);
+            return;
+        }
+        self.arm9_write32_slow(addr, val);
+    }
+
+    #[inline(always)]
+    fn arm7_read8(&mut self, addr: u32, pc: u32) -> u8 {
+        if (addr & 0xFF80_0000) == 0x0380_0000 {
+            return self.arm7_wram[(addr as usize) & (ARM7_WRAM_SIZE - 1)];
+        }
+        if (addr & 0xFF00_0000) == 0x0200_0000 {
+            return self.main_ram[(addr & MAIN_RAM_MASK) as usize];
+        }
+        self.arm7_read8_slow(addr, pc)
+    }
+
+    #[inline(always)]
+    fn arm7_read16(&mut self, mut addr: u32, pc: u32) -> u16 {
+        addr &= !1;
+        if (addr & 0xFF80_0000) == 0x0380_0000 {
+            return read_u16_pow2(&self.arm7_wram, addr);
+        }
+        if (addr & 0xFF00_0000) == 0x0200_0000 {
+            return read_u16_pow2(&self.main_ram, addr);
+        }
+        self.arm7_read16_slow(addr, pc)
+    }
+
+    #[inline(always)]
+    fn arm7_read32(&mut self, mut addr: u32, pc: u32) -> u32 {
+        addr &= !3;
+        if (addr & 0xFF80_0000) == 0x0380_0000 {
+            return read_u32_pow2(&self.arm7_wram, addr);
+        }
+        if (addr & 0xFF00_0000) == 0x0200_0000 {
+            return read_u32_pow2(&self.main_ram, addr);
+        }
+        self.arm7_read32_slow(addr, pc)
+    }
+
+    #[inline(always)]
+    fn arm7_write8(&mut self, addr: u32, val: u8, pc: u32) {
+        if (addr & 0xFF80_0000) == 0x0380_0000 {
+            self.arm7_wram[(addr as usize) & (ARM7_WRAM_SIZE - 1)] = val;
+            return;
+        }
+        if (addr & 0xFF00_0000) == 0x0200_0000 {
+            self.main_ram[(addr & MAIN_RAM_MASK) as usize] = val;
+            return;
+        }
+        self.arm7_write8_slow(addr, val, pc);
+    }
+
+    #[inline(always)]
+    fn arm7_write16(&mut self, mut addr: u32, val: u16, pc: u32) {
+        addr &= !1;
+        if (addr & 0xFF80_0000) == 0x0380_0000 {
+            write_u16_pow2(&mut self.arm7_wram, addr, val);
+            return;
+        }
+        if (addr & 0xFF00_0000) == 0x0200_0000 {
+            write_u16_pow2(&mut self.main_ram, addr, val);
+            return;
+        }
+        self.arm7_write16_slow(addr, val, pc);
+    }
+
+    #[inline(always)]
+    fn arm7_write32(&mut self, mut addr: u32, val: u32, pc: u32) {
+        addr &= !3;
+        if (addr & 0xFF80_0000) == 0x0380_0000 {
+            write_u32_pow2(&mut self.arm7_wram, addr, val);
+            return;
+        }
+        if (addr & 0xFF00_0000) == 0x0200_0000 {
+            write_u32_pow2(&mut self.main_ram, addr, val);
+            return;
+        }
+        self.arm7_write32_slow(addr, val, pc);
+    }
+
+    #[inline(always)]
     fn arm9_bus_timings(&self, slot14: usize) -> [u8; 4] {
-        let row = self.arm9_mem_timings[slot14];
+        let row = self.arm9_mem_timings[slot14 & 0x3_FFFF];
         [row[0], row[1], row[2], row[3]]
     }
 
-    #[inline]
+    #[inline(always)]
     fn arm9_clock_shift(&self) -> u8 {
         1
     }
 
-    #[inline]
+    #[inline(always)]
     fn arm7_bus_timings(&self, slot15: usize) -> [u8; 4] {
-        self.arm7_mem_timings[slot15]
+        match slot15 >> 9 {
+            0x03 => [1, 1, 1, 1],
+            0x02 => [8, 1, 9, 2],
+            0x04 => {
+                if slot15 < 0x0900 {
+                    [1, 1, 1, 1]
+                } else {
+                    self.arm7_mem_timings[slot15 & 0x1_FFFF]
+                }
+            }
+            0x06 => [1, 1, 2, 2],
+            0x08..=0x0A => self.arm7_mem_timings[slot15 & 0x1_FFFF],
+            _ => [1, 1, 1, 1],
+        }
     }
 
     #[inline]
