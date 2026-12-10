@@ -12,11 +12,13 @@ pub mod bios;
 pub mod cart;
 pub mod dma;
 pub mod fifo;
+pub mod gpu;
 pub mod ipc;
 pub mod math;
 pub mod rtc;
 pub mod scheduler;
 pub mod spi;
+pub mod spu;
 pub mod timers;
 
 /// Top-level emulator configuration options.
