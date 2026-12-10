@@ -1,0 +1,25 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  emulator:
+    uses: emuforge/forge/.github/workflows/emulator.yml@main
+  # When there is an app to package (apps/dsemu and packaging/), this names each build, makes its
+  # Linux, Android, Wasm and macOS packages, and publishes a pre-release for each commit to main.
+  # It has to be here before the launch:
+  #
+  # release:
+  #   needs: emulator
+  #   permissions:
+  #     contents: write
+  #     id-token: write
+  #     attestations: write
+  #   uses: emuforge/forge/.github/workflows/emulator-release.yml@main
+  #   with:
+  #     macos: true
+  #   # emuforge's key for the Android app, used only for a push to main.
+  #   secrets: inherit
