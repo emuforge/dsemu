@@ -7,4 +7,5 @@ are for people who build it and work on it.
 - [Features](features.md): the base and the console's hardware, and what is there
 - [Architecture](architecture.md): how it is put together, and how its parts talk to each other
 - [The hardware](hw/README.md): a page for each part of the console
+- [Performance](performance.md): measured benchmarks and optimization roadmap
 - [Development](development.md): how to build, check and test it

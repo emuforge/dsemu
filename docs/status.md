@@ -7,20 +7,38 @@ on dsemu belongs in its compatibility database on emuforge.org, and never here.
 
 | Subsystem | State | Notes |
 |---|---|---|
-| CPUs (ARM946E-S + ARM7TDMI) | not started | Planned interpreter port from melonDS (`068ef39`) |
-| Memory, Bus, IPC, Timers, DMA | not started | Dual-CPU scheduler and memory maps |
-| Built-in BIOS & SPI Firmware | not started | Pure-Rust FreeBIOS generator (BSD-2-Clause) + generated SPI firmware |
-| Slot-1 Cartridges & Saves | not started | Retail ROM + EEPROM/Flash/FRAM; NAND carts deferred |
-| 2D Graphics (Engines A & B) | not started | Software `GPU2D_Soft` + VRAM banks A-I + display capture |
-| 3D Graphics (Geometry + Rasterizer) | not started | Software `GPU3D_Soft` behind renderer trait; Vulkan planned later |
-| Audio (16-channel SPU) | not started | Hardware output only (no non-hardware interpolation extras) |
-| Input (Buttons + Touchscreen + Lid) | not started | Pointer-mapped touchscreen; microphone stubbed silent |
-| Savestates | not started | Deterministic `forge-state` versioned snapshots |
+| CPUs (ARM946E-S + ARM7TDMI) | working | Cycle-exact interpreter port from melonDS (`068ef39`), `#![forbid(unsafe_code)]` |
+| Memory, Bus, IPC, Timers, DMA | working | Dual-CPU scheduler, waitstate tables, Main RAM DMA burst timings, IPC FIFOs |
+| Built-in BIOS & SPI Firmware | working | Pure-Rust FreeBIOS generator (BSD-2-Clause, byte-identical to melonDS) + generated SPI firmware + direct boot |
+| Slot-1 Cartridges & Saves | working | Retail ROM (KEY1/KEY2), EEPROM (512 B, 8 KB, 64 KB, 128 KB), Flash (256 KB-1 MB), IR wrapper; NAND carts deferred |
+| 2D Graphics (Engines A & B) | working | Software `GPU2D`, VRAM banks A-I with coherent flat mirrors, display capture, blending, windows, mosaic |
+| 3D Graphics (Geometry + Rasterizer) | working | Full `GPU3D` geometry engine, GXFIFO, matrix stack, lighting, clipping, and `SoftRenderer3d` behind `Gpu3dRenderer` trait |
+| Audio (16-channel SPU) | working | PCM8, PCM16, IMA-ADPCM, PSG, Noise, 2 capture units, deterministic 48 kHz resampler |
+| Input (Buttons + Touchscreen + Lid) | working | Full DS buttons, lid switch, pointer-mapped bottom touchscreen; microphone is a silent stub (`0x800`) |
+| Savestates | working | Deterministic versioned `forge-state` snapshots verified with `dsemu-lab steady` |
 
-## The app
+## The app and tools
 
-None of the applications (`apps/dsemu`, `apps/dsemu-libretro`, `apps/dsemu-dev`, `apps/dsemu-lab`)
-are wired up yet. A WebAssembly target (`apps/dsemu-wasm`) is intentionally omitted for now.
+- `apps/dsemu`: standalone `forge-app` desktop frontend with vertical/horizontal/single-screen
+  layouts, configurable screen gap, mouse-to-touchscreen mapping, savestates, battery save
+  persistence, controls menu, and Linux desktop metadata (`packaging/linux/`).
+- `apps/dsemu-libretro`: libretro core via `forge-libretro`, verified with `forge-libretro-check`.
+- `apps/dsemu-dev`: headless developer CLI (`run` for lockstep state/framebuffer hashes and PPM
+  dumps, `bench` for FPS profiling).
+- `apps/dsemu-lab`: `forge-sweep` compatibility lab using lowercase SHA-1 of the complete `.nds`
+  ROM file (`identify`, `steady`, `sweep`).
+- `apps/dsemu-wasm`: intentionally omitted for now.
+
+## Lockstep verification
+
+Compared frame-by-frame against the pinned headless melonDS reference build (`068ef39`,
+interpreter + single-threaded `SoftRenderer`, deterministic RTC `2000-01-01 00:00:00`):
+
+- 600/600 single-cycle (`ARM9Timestamp`, `ARM7Timestamp`, `PC`), 4 MB Main RAM, and top/bottom
+  framebuffer exact matches on *New Super Mario Bros.* and *Mario Kart DS*.
+- 300/300 exact framebuffer matches on *Super Mario 64 DS* (300/300 state), *Chrono Trigger*
+  (300/300 state), *The Legend of Zelda: Phantom Hourglass* (300/300 state), and *Castlevania:
+  Dawn of Sorrow* (298/300 Main RAM, 300/300 framebuffers).
 
 ## Commandments not kept yet
 
@@ -29,10 +47,16 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 | | Missing |
 |---|---|
-| 1 to 9 | emulator core, app, libretro, lab, tests, and lockstep verification not built yet |
+| 3 (wrapping) | C API (`forge-c`) and WebAssembly (`apps/dsemu-wasm`) are not built yet |
+| 6 (compatibility database) | Full library sweep and publication to `dsemu-compatibility` not run yet |
+| 9 (releases) | Release packaging scripts and CI workflows not enabled yet |
 
 ## Known gaps and guesses
 
 - No real Nintendo DS hardware with a flashcart or debug interface is available to the developer;
-  verification rests on lockstep comparison against the pinned melonDS build, public hardware test
-  ROMs, and GBATEK documentation.
+  verification rests on lockstep comparison against the pinned melonDS build, unit tests, and
+  GBATEK documentation.
+- Microphone input returns centered silence (`0x800`); real audio capture is not implemented.
+- Wi-Fi (`0x04800000..0x04810000`) implements non-network register/power-state and 8 us timer
+  behavior for boot parity; wireless networking / local multiplayer is deferred.
+- DSi (TWL) extensions, Slot-2 GBA cartridges, and Slot-1 NAND-save cartridges are deferred.

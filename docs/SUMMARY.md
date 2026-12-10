@@ -12,4 +12,5 @@
   - [2D Graphics, VRAM, and Display Timing](hw/video.md)
   - [3D Geometry Engine and Software Rasterizer](hw/gpu3d.md)
   - [Sound Processing Unit (SPU)](hw/audio.md)
+- [Performance](performance.md)
 - [Development](development.md)
