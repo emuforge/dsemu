@@ -1,0 +1,21 @@
+[package]
+name = "dsemu-libretro"
+description = "dsemu as a libretro core: forge's libretro adapter over dsemu's core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "dsemu_libretro"
+crate-type = ["cdylib"]
+
+[dependencies]
+dsemu = { path = "../dsemu", default-features = false }
+forge-libretro.workspace = true

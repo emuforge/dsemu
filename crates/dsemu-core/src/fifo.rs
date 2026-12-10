@@ -4,10 +4,10 @@
 /// A fixed-capacity FIFO ring buffer with sticky last-read semantics on underflow.
 #[derive(Clone, Debug)]
 pub struct Fifo<T: Copy + Default, const N: usize> {
-    entries: [T; N],
-    occupied: u32,
-    read_pos: u32,
-    write_pos: u32,
+    pub(crate) entries: [T; N],
+    pub(crate) occupied: u32,
+    pub(crate) read_pos: u32,
+    pub(crate) write_pos: u32,
 }
 
 impl<T: Copy + Default, const N: usize> Default for Fifo<T, N> {

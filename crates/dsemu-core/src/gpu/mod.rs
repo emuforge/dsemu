@@ -169,8 +169,8 @@ pub struct Gpu {
     pub screen_swap: bool,
 
     // Double-buffered 256x192 RGBA8 framebuffers: `[buf_idx][0 = top, 1 = bottom]`.
-    framebuffers: [[Box<[u32; SCREEN_PIXELS]>; 2]; 2],
-    back_buffer: usize,
+    pub(crate) framebuffers: [[Box<[u32; SCREEN_PIXELS]>; 2]; 2],
+    pub(crate) back_buffer: usize,
     // Temporary 18-bit line scratchpad for Engine A / B before 8-bit expansion.
     scratch_a: [u32; SCREEN_WIDTH],
     scratch_b: [u32; SCREEN_WIDTH],

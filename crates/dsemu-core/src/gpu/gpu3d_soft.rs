@@ -391,6 +391,7 @@ pub struct SoftRenderer3d {
     stencil_buffer: Box<[u8; 256 * 2]>,
     prev_is_shadow_mask: bool,
     frame_identical: bool,
+    force_rerender: bool,
     scrolled_line: [u32; 256],
 }
 
@@ -412,6 +413,7 @@ impl SoftRenderer3d {
             stencil_buffer: Box::new([0u8; 256 * 2]),
             prev_is_shadow_mask: false,
             frame_identical: false,
+            force_rerender: true,
             scrolled_line: [0u32; 256],
         }
     }
@@ -1892,12 +1894,15 @@ impl Gpu3dRenderer for SoftRenderer3d {
         self.stencil_buffer.fill(0);
         self.prev_is_shadow_mask = false;
         self.frame_identical = false;
+        self.force_rerender = true;
         self.scrolled_line.fill(0);
     }
 
     fn render_frame(&mut self, gpu3d: &Gpu3d, vram: &mut Vram) {
         let vram_changed = vram.make_texture_coherent();
-        self.frame_identical = !vram_changed && gpu3d.render_frame_identical;
+        self.frame_identical =
+            !self.force_rerender && !vram_changed && gpu3d.render_frame_identical;
+        self.force_rerender = false;
         if !self.frame_identical {
             self.clear_buffers(gpu3d, vram);
             self.render_polygons(gpu3d, vram);
@@ -1906,7 +1911,9 @@ impl Gpu3dRenderer for SoftRenderer3d {
 
     fn finish_rendering(&mut self, _gpu3d: &Gpu3d) {}
 
-    fn restart_frame(&mut self) {}
+    fn restart_frame(&mut self) {
+        self.force_rerender = true;
+    }
 
     fn get_line(&mut self, gpu3d: &Gpu3d, line: usize) -> &[u32; 256] {
         if gpu3d.abort_frame || line >= 192 {

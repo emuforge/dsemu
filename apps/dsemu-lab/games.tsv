@@ -1,0 +1,10 @@
+# The releases that the lab runs (forge-sweep's games.rs has the format), for the Nintendo DS.
+# What identifies a game is the lowercase SHA-1 of its complete `.nds` file (`dsemu-lab identify FILE`).
+# Retail NTR games only (the harness's guides/rules.md). It has no game data.
+5a8d22d41caa2c0ff41fb4a2b885a6be607e22d9	advance-wars-dual-strike	usa-australia-5a8d22d4	Advance Wars - Dual Strike			
+47530ff87e608f88105a314fdf36dc385f8dec94	castlevania-dawn-of-sorrow	usa-47530ff8	Castlevania - Dawn of Sorrow			
+11f9e8204e484eab42181b210c9f214584be75bf	chrono-trigger	usa-11f9e820	Chrono Trigger			
+4c8f52dd719918bbcd46e73a8bae8628139c1b85	the-legend-of-zelda-phantom-hourglass	usa-4c8f52dd	The Legend of Zelda - Phantom Hourglass			
+691e00d9a5dd80b04f80cc7559503e8b06848785	mario-kart-ds	usa-australia-691e00d9	Mario Kart DS			
+a22713711b5cd58dfbafc9688dadea66c59888ce	new-super-mario-bros	usa-australia-a2271371	New Super Mario Bros.			
+a5b8bd846725965c588b6fc591f1fe822f7bbdbd	super-mario-64-ds	usa-a5b8bd84	Super Mario 64 DS			

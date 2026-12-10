@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=dsemu
+Comment=Nintendo DS emulator
+Exec=dsemu %f
+Icon=dsemu
+Terminal=false
+Categories=Game;Emulator;

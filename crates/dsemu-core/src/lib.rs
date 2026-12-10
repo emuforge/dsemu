@@ -21,6 +21,7 @@ pub mod rtc;
 pub mod scheduler;
 pub mod spi;
 pub mod spu;
+pub mod state;
 pub mod timers;
 
 pub use nds::Nds;

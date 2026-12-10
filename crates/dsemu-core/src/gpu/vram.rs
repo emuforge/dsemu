@@ -168,6 +168,36 @@ impl Vram {
         self.reset_cache();
     }
 
+    /// Rebuilds all derived VRAM mappings and invalidates flat mirrors after savestate load.
+    pub(crate) fn rebuild_after_load(&mut self) {
+        let saved = self.vram_cnt;
+        self.vram_cnt = [0; 9];
+        self.vram_stat = 0;
+        self.map_lcdc = 0;
+        self.map_abg = [0; 0x20];
+        self.map_aobj = [0; 0x10];
+        self.map_bbg = [0; 0x8];
+        self.map_bobj = [0; 0x8];
+        self.map_abg_ext_pal = [0; 4];
+        self.map_aobj_ext_pal = [0; 1];
+        self.map_bbg_ext_pal = [0; 4];
+        self.map_bobj_ext_pal = [0; 1];
+        self.map_texture = [0; 4];
+        self.map_tex_pal = [0; 8];
+        self.map_arm7 = [0; 2];
+        self.map_vram_ab(0, saved[0]);
+        self.map_vram_ab(1, saved[1]);
+        self.map_vram_cd(2, saved[2]);
+        self.map_vram_cd(3, saved[3]);
+        self.map_vram_e(saved[4]);
+        self.map_vram_fg(5, saved[5]);
+        self.map_vram_fg(6, saved[6]);
+        self.map_vram_h(saved[7]);
+        self.map_vram_i(saved[8]);
+        self.reset_cache();
+        self.dirty_bank = [[u64::MAX; 4]; 9];
+    }
+
     /// Invalidates all flat VRAM caches (used on reset and savestate load).
     pub fn reset_cache(&mut self) {
         self.dirty_bank = [[0; 4]; 9];

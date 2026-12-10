@@ -11,3 +11,6 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+forge-state.workspace = true

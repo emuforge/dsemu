@@ -77,20 +77,20 @@ pub const CPU_STOP_GX_STALL: u32 = 1 << 31;
 /// identically.
 #[derive(Clone)]
 pub struct WifiStub {
-    ram: Box<[u8; 0x2000]>,
-    io: Box<[u16; 0x800]>,
-    bb_regs: [u8; 0x100],
-    bb_regs_ro: [u8; 0x100],
-    random: u16,
-    enabled: bool,
-    power_on: bool,
-    timer_error: i32,
-    us_timestamp: u64,
-    us_counter: u64,
-    us_compare: u64,
-    block_beacon_irq14: bool,
-    cmd_counter: u32,
-    us_until_power_on: i32,
+    pub(crate) ram: Box<[u8; 0x2000]>,
+    pub(crate) io: Box<[u16; 0x800]>,
+    pub(crate) bb_regs: [u8; 0x100],
+    pub(crate) bb_regs_ro: [u8; 0x100],
+    pub(crate) random: u16,
+    pub(crate) enabled: bool,
+    pub(crate) power_on: bool,
+    pub(crate) timer_error: i32,
+    pub(crate) us_timestamp: u64,
+    pub(crate) us_counter: u64,
+    pub(crate) us_compare: u64,
+    pub(crate) block_beacon_irq14: bool,
+    pub(crate) cmd_counter: u32,
+    pub(crate) us_until_power_on: i32,
 }
 
 impl Default for WifiStub {
@@ -725,7 +725,7 @@ pub struct Bus {
     pub rcnt: u16,
 
     /// Empty Slot-2 open-bus decay value matching melonDS `GBACartSlot`.
-    gba_open_bus_decay: u16,
+    pub(crate) gba_open_bus_decay: u16,
 
     /// Whether the emulated console is running (false after power-off or bad exception).
     pub running: bool,
@@ -737,7 +737,7 @@ pub struct Bus {
     pub lag_frame_flag: bool,
     /// System timestamp at start of current frame.
     pub frame_start_timestamp: u64,
-    last_sys_clock_cycles: u64,
+    pub(crate) last_sys_clock_cycles: u64,
 }
 
 impl Default for Bus {
@@ -1015,6 +1015,18 @@ impl Bus {
         }
         self.wifi_wait_cnt = val;
         self.update_wifi_timings();
+    }
+
+    /// Rebuilds all derived bus waitstate tables and shared WRAM masks after savestate load.
+    pub(crate) fn rebuild_after_load(&mut self) {
+        let wram = self.wram_cnt;
+        self.wram_cnt = 0xFF;
+        self.map_shared_wram(wram);
+        self.init_timings();
+        self.set_gba_slot_timings();
+        self.update_wifi_timings();
+        self.gpu.vram.rebuild_after_load();
+        self.gpu.rend3d.restart_frame();
     }
 
     fn set_gba_slot_timings(&mut self) {

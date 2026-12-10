@@ -429,6 +429,64 @@ impl Nds {
         &self.bus.spu.output_samples
     }
 
+    /// Nominal Nintendo DS NTR frame rate in Hz (`33,513,982 / 560,190` ~= `59.8261 Hz`).
+    #[must_use]
+    pub const fn frame_rate() -> f64 {
+        33_513_982.0 / 560_190.0
+    }
+
+    /// Returns whether the inserted cartridge's save memory has been written since the last clear.
+    #[must_use]
+    pub fn save_dirty(&self) -> bool {
+        self.bus.cart_slot.cart.as_ref().is_some_and(|c| c.save.dirty)
+    }
+
+    /// Clears the cartridge save dirty flag after flushing to disk.
+    pub fn clear_save_dirty(&mut self) {
+        if let Some(cart) = self.bus.cart_slot.cart.as_mut() {
+            cart.save.dirty = false;
+        }
+    }
+
+    /// Returns a human-readable label describing the inserted cartridge's save memory.
+    #[must_use]
+    pub fn save_label(&self) -> String {
+        let Some(cart) = self.bus.cart_slot.cart.as_ref() else {
+            return "None".into();
+        };
+        let len = cart.save.data.len();
+        if len == 0 {
+            return "None".into();
+        }
+        let kind = match cart.save.kind {
+            crate::cart::save::SaveChipKind::None => return "None".into(),
+            crate::cart::save::SaveChipKind::EepromTiny
+            | crate::cart::save::SaveChipKind::Eeprom => "EEPROM",
+            crate::cart::save::SaveChipKind::Flash => "Flash",
+        };
+        if len >= 1024 { format!("{kind} {} KB", len / 1024) } else { format!("{kind} {len} B") }
+    }
+
+    /// Returns the currently loaded cartridge's 4-byte ASCII game code, if any.
+    #[must_use]
+    pub fn game_code(&self) -> Option<String> {
+        self.bus
+            .cart_slot
+            .cart
+            .as_ref()
+            .map(|c| String::from_utf8_lossy(&c.header.game_code).into_owned())
+    }
+
+    /// Returns the currently loaded cartridge's trimmed 12-byte header title, if any.
+    #[must_use]
+    pub fn game_title(&self) -> Option<String> {
+        self.bus.cart_slot.cart.as_ref().and_then(|c| {
+            let end = c.header.game_title.iter().position(|&b| b == 0).unwrap_or(12);
+            let s = String::from_utf8_lossy(&c.header.game_title[..end]).trim().to_owned();
+            (!s.is_empty()).then_some(s)
+        })
+    }
+
     /// Returns the currently loaded cartridge's battery-backed save memory, if any.
     #[must_use]
     pub fn save_data(&self) -> Option<&[u8]> {
