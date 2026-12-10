@@ -98,20 +98,18 @@ pub struct GpuAction {
     pub schedule_disp_fifo: Option<(bool, i32, u32)>,
 }
 
-#[inline]
-fn expand_6bit_to_rgba(c: u32) -> u32 {
-    let r6 = c & 0x3F;
-    let g6 = (c >> 8) & 0x3F;
-    let b6 = (c >> 16) & 0x3F;
-    let r8 = (r6 << 2) | (r6 >> 4);
-    let g8 = (g6 << 2) | (g6 >> 4);
-    let b8 = (b6 << 2) | (b6 >> 4);
-    r8 | (g8 << 8) | (b8 << 16) | 0xFF00_0000
+#[inline(always)]
+const fn expand_6bit_to_rgba(c: u32) -> u32 {
+    let rgb = c & 0x003F_3F3F;
+    ((rgb << 2) | ((rgb >> 4) & 0x0003_0303)) | 0xFF00_0000
 }
 
-fn apply_master_brightness(regval: u16, line: &mut [u32]) {
+fn apply_master_brightness(regval: u16, line: &mut [u32; SCREEN_WIDTH]) {
     let mode = regval >> 14;
     let factor = u32::from((regval & 0x1F).min(16));
+    if factor == 0 {
+        return;
+    }
     if mode == 1 {
         for px in line.iter_mut() {
             *px = color_brightness_up(*px, factor, 0x0);
@@ -120,6 +118,19 @@ fn apply_master_brightness(regval: u16, line: &mut [u32]) {
         for px in line.iter_mut() {
             *px = color_brightness_down(*px, factor, 0xF);
         }
+    }
+}
+
+#[inline(always)]
+fn master_brightness_active(regval: u16) -> bool {
+    let mode = regval >> 14;
+    (mode == 1 || mode == 2) && (regval & 0x1F) != 0
+}
+
+#[inline]
+fn expand_scanline_rgba(src: &[u32; SCREEN_WIDTH], dst: &mut [u32]) {
+    for (d, &s) in dst[..SCREEN_WIDTH].iter_mut().zip(src.iter()) {
+        *d = expand_6bit_to_rgba(s);
     }
 }
 
@@ -493,33 +504,55 @@ impl Gpu {
 
     fn draw_scanline(&mut self, dst_line: usize) {
         let vline = usize::from(self.v_count);
-        if vline < 192 {
-            let line_3d = *self.rend3d.get_line(&self.gpu3d, vline);
-            self.gpu2d_a.draw_scanline(vline as u32, &mut self.vram, Some(&line_3d));
-            self.gpu2d_b.draw_scanline(vline as u32, &mut self.vram, None);
-
-            self.draw_scanline_a(vline);
-            self.draw_scanline_b();
-
-            if self.capture_enable {
-                self.do_capture(vline, &line_3d);
-            }
-        } else {
-            self.scratch_a.fill(0x003F_3F3F);
-            self.scratch_b.fill(0x003F_3F3F);
-        }
-
         let dst_off = dst_line * SCREEN_WIDTH;
         let (idx_a, idx_b) = if self.screen_swap { (0, 1) } else { (1, 0) };
         let back = self.back_buffer;
 
-        if self.screens_enabled {
-            for i in 0..SCREEN_WIDTH {
-                self.framebuffers[back][idx_a][dst_off + i] =
-                    expand_6bit_to_rgba(self.scratch_a[i]);
-                self.framebuffers[back][idx_b][dst_off + i] =
-                    expand_6bit_to_rgba(self.scratch_b[i]);
+        if vline < 192 {
+            let line_3d = self.rend3d.get_line(&self.gpu3d, vline);
+            self.gpu2d_a.draw_scanline(vline as u32, &mut self.vram, Some(line_3d));
+            self.gpu2d_b.draw_scanline(vline as u32, &mut self.vram, None);
+
+            if self.screens_enabled {
+                let disp_a = (self.gpu2d_a.disp_cnt >> 16) & 0x3;
+                if disp_a == 1 && !master_brightness_active(self.master_brightness_a) {
+                    expand_scanline_rgba(
+                        &self.gpu2d_a.output_line,
+                        &mut self.framebuffers[back][idx_a][dst_off..dst_off + SCREEN_WIDTH],
+                    );
+                } else {
+                    self.draw_scanline_a(vline);
+                    expand_scanline_rgba(
+                        &self.scratch_a,
+                        &mut self.framebuffers[back][idx_a][dst_off..dst_off + SCREEN_WIDTH],
+                    );
+                }
+
+                let disp_b = (self.gpu2d_b.disp_cnt >> 16) & 0x1;
+                if disp_b != 0 && !master_brightness_active(self.master_brightness_b) {
+                    expand_scanline_rgba(
+                        &self.gpu2d_b.output_line,
+                        &mut self.framebuffers[back][idx_b][dst_off..dst_off + SCREEN_WIDTH],
+                    );
+                } else {
+                    self.draw_scanline_b();
+                    expand_scanline_rgba(
+                        &self.scratch_b,
+                        &mut self.framebuffers[back][idx_b][dst_off..dst_off + SCREEN_WIDTH],
+                    );
+                }
+            } else {
+                self.framebuffers[back][idx_a][dst_off..dst_off + SCREEN_WIDTH].fill(0xFF00_0000);
+                self.framebuffers[back][idx_b][dst_off..dst_off + SCREEN_WIDTH].fill(0xFF00_0000);
             }
+
+            if self.capture_enable {
+                let line_3d_copy = *self.rend3d.get_line(&self.gpu3d, vline);
+                self.do_capture(vline, &line_3d_copy);
+            }
+        } else if self.screens_enabled {
+            self.framebuffers[back][idx_a][dst_off..dst_off + SCREEN_WIDTH].fill(0xFFFF_FFFF);
+            self.framebuffers[back][idx_b][dst_off..dst_off + SCREEN_WIDTH].fill(0xFFFF_FFFF);
         } else {
             self.framebuffers[back][idx_a][dst_off..dst_off + SCREEN_WIDTH].fill(0xFF00_0000);
             self.framebuffers[back][idx_b][dst_off..dst_off + SCREEN_WIDTH].fill(0xFF00_0000);

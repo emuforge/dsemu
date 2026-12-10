@@ -1300,8 +1300,13 @@ impl Bus {
     // ---- Timers, GPU3D, DMA, and System Events ----
 
     /// Advances active timers for `cpu` (`0` = ARM9, `1` = ARM7) to its current timestamp.
+    #[inline]
     pub fn run_timers(&mut self, cpu: usize) {
         let now = if cpu == 0 { self.cpu_timestamp[0] >> 1 } else { self.cpu_timestamp[1] };
+        if self.timers.check_mask[cpu] == 0 {
+            self.timers.timestamp[cpu] = now;
+            return;
+        }
         let mut irqs = 0u32;
         self.timers.run(cpu, now, |_, irq| {
             irqs |= 1 << irq;
@@ -3787,8 +3792,11 @@ impl ArmBus for Bus {
 
     #[inline(always)]
     fn arm7_read8(&mut self, addr: u32, pc: u32) -> u8 {
-        if (addr & 0xFF80_0000) == 0x0380_0000 {
-            return self.arm7_wram[(addr as usize) & (ARM7_WRAM_SIZE - 1)];
+        if (addr & 0xFF00_0000) == 0x0300_0000 {
+            if (addr & 0x0080_0000) != 0 || self.swram7_mask == 0 {
+                return self.arm7_wram[(addr as usize) & (ARM7_WRAM_SIZE - 1)];
+            }
+            return self.shared_wram[self.swram7_base + ((addr as usize) & self.swram7_mask)];
         }
         if (addr & 0xFF00_0000) == 0x0200_0000 {
             return self.main_ram[(addr & MAIN_RAM_MASK) as usize];
@@ -3799,8 +3807,13 @@ impl ArmBus for Bus {
     #[inline(always)]
     fn arm7_read16(&mut self, mut addr: u32, pc: u32) -> u16 {
         addr &= !1;
-        if (addr & 0xFF80_0000) == 0x0380_0000 {
-            return read_u16_pow2(&self.arm7_wram, addr);
+        if (addr & 0xFF00_0000) == 0x0300_0000 {
+            if (addr & 0x0080_0000) != 0 || self.swram7_mask == 0 {
+                return read_u16_pow2(&self.arm7_wram, addr);
+            }
+            let off =
+                (self.swram7_base + ((addr as usize) & self.swram7_mask)) & (SHARED_WRAM_SIZE - 2);
+            return u16::from_le_bytes([self.shared_wram[off], self.shared_wram[off + 1]]);
         }
         if (addr & 0xFF00_0000) == 0x0200_0000 {
             return read_u16_pow2(&self.main_ram, addr);
@@ -3811,8 +3824,18 @@ impl ArmBus for Bus {
     #[inline(always)]
     fn arm7_read32(&mut self, mut addr: u32, pc: u32) -> u32 {
         addr &= !3;
-        if (addr & 0xFF80_0000) == 0x0380_0000 {
-            return read_u32_pow2(&self.arm7_wram, addr);
+        if (addr & 0xFF00_0000) == 0x0300_0000 {
+            if (addr & 0x0080_0000) != 0 || self.swram7_mask == 0 {
+                return read_u32_pow2(&self.arm7_wram, addr);
+            }
+            let off =
+                (self.swram7_base + ((addr as usize) & self.swram7_mask)) & (SHARED_WRAM_SIZE - 4);
+            return u32::from_le_bytes([
+                self.shared_wram[off],
+                self.shared_wram[off + 1],
+                self.shared_wram[off + 2],
+                self.shared_wram[off + 3],
+            ]);
         }
         if (addr & 0xFF00_0000) == 0x0200_0000 {
             return read_u32_pow2(&self.main_ram, addr);
@@ -3822,8 +3845,13 @@ impl ArmBus for Bus {
 
     #[inline(always)]
     fn arm7_write8(&mut self, addr: u32, val: u8, pc: u32) {
-        if (addr & 0xFF80_0000) == 0x0380_0000 {
-            self.arm7_wram[(addr as usize) & (ARM7_WRAM_SIZE - 1)] = val;
+        if (addr & 0xFF00_0000) == 0x0300_0000 {
+            if (addr & 0x0080_0000) != 0 || self.swram7_mask == 0 {
+                self.arm7_wram[(addr as usize) & (ARM7_WRAM_SIZE - 1)] = val;
+            } else {
+                let off = self.swram7_base + ((addr as usize) & self.swram7_mask);
+                self.shared_wram[off] = val;
+            }
             return;
         }
         if (addr & 0xFF00_0000) == 0x0200_0000 {
@@ -3836,8 +3864,14 @@ impl ArmBus for Bus {
     #[inline(always)]
     fn arm7_write16(&mut self, mut addr: u32, val: u16, pc: u32) {
         addr &= !1;
-        if (addr & 0xFF80_0000) == 0x0380_0000 {
-            write_u16_pow2(&mut self.arm7_wram, addr, val);
+        if (addr & 0xFF00_0000) == 0x0300_0000 {
+            if (addr & 0x0080_0000) != 0 || self.swram7_mask == 0 {
+                write_u16_pow2(&mut self.arm7_wram, addr, val);
+            } else {
+                let off = (self.swram7_base + ((addr as usize) & self.swram7_mask))
+                    & (SHARED_WRAM_SIZE - 2);
+                self.shared_wram[off..off + 2].copy_from_slice(&val.to_le_bytes());
+            }
             return;
         }
         if (addr & 0xFF00_0000) == 0x0200_0000 {
@@ -3850,8 +3884,14 @@ impl ArmBus for Bus {
     #[inline(always)]
     fn arm7_write32(&mut self, mut addr: u32, val: u32, pc: u32) {
         addr &= !3;
-        if (addr & 0xFF80_0000) == 0x0380_0000 {
-            write_u32_pow2(&mut self.arm7_wram, addr, val);
+        if (addr & 0xFF00_0000) == 0x0300_0000 {
+            if (addr & 0x0080_0000) != 0 || self.swram7_mask == 0 {
+                write_u32_pow2(&mut self.arm7_wram, addr, val);
+            } else {
+                let off = (self.swram7_base + ((addr as usize) & self.swram7_mask))
+                    & (SHARED_WRAM_SIZE - 4);
+                self.shared_wram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+            }
             return;
         }
         if (addr & 0xFF00_0000) == 0x0200_0000 {

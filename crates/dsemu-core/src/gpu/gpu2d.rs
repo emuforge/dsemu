@@ -96,7 +96,16 @@ pub const fn color_brightness_down(val: u32, factor: u32, bias: u32) -> u32 {
     rb | g | 0xFF00_0000
 }
 
-#[inline]
+#[inline(always)]
+const fn rgb15_to_18(color: u16) -> u32 {
+    let c = color as u32;
+    let r = (c & 0x001F) << 1;
+    let g = ((c & 0x03E0) << 4) | ((c & 0x8000) >> 7);
+    let b = (c & 0x7C00) << 7;
+    r | g | b
+}
+
+#[inline(always)]
 fn read_u16_slice(buf: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([buf[off], buf[off + 1]])
 }
@@ -723,13 +732,22 @@ impl Gpu2d {
 
     // ---- Software 2D scanline renderer ----
 
-    #[inline]
+    #[inline(always)]
     fn draw_pixel(&mut self, i: usize, color: u16, flag: u32) {
-        let r = u32::from(color & 0x001F) << 1;
-        let g = (u32::from(color & 0x03E0) >> 4) | (u32::from(color & 0x8000) >> 15);
-        let b = u32::from(color & 0x7C00) >> 9;
         self.bg_obj_line[i + 256] = self.bg_obj_line[i];
-        self.bg_obj_line[i] = r | (g << 8) | (b << 16) | flag;
+        self.bg_obj_line[i] = rgb15_to_18(color) | flag;
+    }
+
+    #[inline(always)]
+    fn target2_bit(val2: u32) -> u32 {
+        let flag2 = val2 >> 24;
+        if (flag2 & 0x80) != 0 {
+            0x1000
+        } else if (flag2 & 0x40) != 0 {
+            0x0100
+        } else {
+            flag2 << 8
+        }
     }
 
     #[inline]
@@ -739,16 +757,8 @@ impl Gpu2d {
         let mut evb = 0u32;
 
         let mut flag1 = val1 >> 24;
-        let flag2 = val2 >> 24;
         let blend_cnt = u32::from(self.blend_cnt);
-
-        let target2 = if (flag2 & 0x80) != 0 {
-            0x1000
-        } else if (flag2 & 0x40) != 0 {
-            0x0100
-        } else {
-            flag2 << 8
-        };
+        let target2 = Self::target2_bit(val2);
 
         if (flag1 & 0x80) != 0 && (blend_cnt & target2) != 0 {
             coloreffect = 1;
@@ -787,6 +797,52 @@ impl Gpu2d {
             3 => color_brightness_down(val1, u32::from(self.evy), 0x7),
             4 => color_blend5(val1, val2),
             _ => val1,
+        }
+    }
+
+    fn composite_scanline(&mut self) {
+        let blend_cnt = u32::from(self.blend_cnt);
+        let effect = (blend_cnt >> 6) & 0x3;
+        let has_target2 = (blend_cnt & 0x3F00) != 0;
+
+        if !has_target2 && (effect == 0 || effect == 1 || (blend_cnt & 0x003F) == 0) {
+            self.output_line.copy_from_slice(&self.bg_obj_line[..256]);
+            return;
+        }
+
+        let top = &self.bg_obj_line[..256];
+        let bot = &self.bg_obj_line[256..512];
+
+        if effect == 0 {
+            let eva_reg = u32::from(self.eva);
+            let evb_reg = u32::from(self.evb);
+            for i in 0..256 {
+                let val1 = top[i];
+                if (val1 & 0xC000_0000) == 0 || (val1 & 0xDF00_0000) == 0x5F00_0000 {
+                    self.output_line[i] = val1;
+                } else {
+                    let val2 = bot[i];
+                    let target2 = Self::target2_bit(val2);
+                    if (blend_cnt & target2) == 0 {
+                        self.output_line[i] = val1;
+                    } else if (val1 & 0x8000_0000) != 0 {
+                        let (eva, evb) = if (val1 & 0x4000_0000) != 0 {
+                            let a = (val1 >> 24) & 0x1F;
+                            (a, 16 - a)
+                        } else {
+                            (eva_reg, evb_reg)
+                        };
+                        self.output_line[i] = color_blend4(val1, val2, eva, evb);
+                    } else {
+                        self.output_line[i] = color_blend5(val1, val2);
+                    }
+                }
+            }
+            return;
+        }
+
+        for i in 0..256 {
+            self.output_line[i] = self.color_composite(i, top[i], bot[i]);
         }
     }
 
@@ -831,10 +887,7 @@ impl Gpu2d {
             _ => self.draw_bg_mode7(line, vram, line_3d),
         }
 
-        for i in 0..256 {
-            self.output_line[i] =
-                self.color_composite(i, self.bg_obj_line[i], self.bg_obj_line[256 + i]);
-        }
+        self.composite_scanline();
     }
 
     fn draw_bg_mode(&mut self, bgmode: u32, line: u32, vram: &Vram, line_3d: Option<&[u32; 256]>) {
@@ -922,13 +975,23 @@ impl Gpu2d {
     }
 
     fn draw_bg_3d(&mut self, line_3d: &[u32; 256]) {
-        for i in 0..256 {
-            let c = line_3d[i];
-            if (c >> 24) == 0 || (self.window_mask[i] & 0x01) == 0 {
-                continue;
+        let (top, bot) = self.bg_obj_line.split_at_mut(256);
+        if (self.disp_cnt & 0xE000) == 0 {
+            for i in 0..256 {
+                let c = line_3d[i];
+                if (c >> 24) != 0 {
+                    bot[i] = top[i];
+                    top[i] = c | 0x4000_0000;
+                }
             }
-            self.bg_obj_line[i + 256] = self.bg_obj_line[i];
-            self.bg_obj_line[i] = c | 0x4000_0000;
+        } else {
+            for i in 0..256 {
+                let c = line_3d[i];
+                if (c >> 24) != 0 && (self.window_mask[i] & 0x01) != 0 {
+                    bot[i] = top[i];
+                    top[i] = c | 0x4000_0000;
+                }
+            }
         }
     }
 
@@ -985,9 +1048,139 @@ impl Gpu2d {
             tilemap_addr += ((yoff & 0xF8) << 3) as usize;
         }
 
-        let mos_tbl = &MOSAIC_TABLE[usize::from(self.bg_mosaic_size[0])];
         let flag = 0x0100_0000u32 << bgnum;
         let win_bit = 1u8 << bgnum;
+        let no_window = (self.disp_cnt & 0xE000) == 0;
+
+        if !mosaic {
+            let ext_pal_all =
+                if self.num == 0 { &vram.flat_abg_ext_pal[..] } else { &vram.flat_bbg_ext_pal[..] };
+            let ext_slot_off = extpalslot * (256 * 2 * 16);
+            let (top, bot) = self.bg_obj_line.split_at_mut(256);
+            let win_mask = &self.window_mask;
+            let y_in_tile = yoff & 7;
+
+            if (bgcnt & (1 << 7)) != 0 {
+                // Fast tile-at-a-time 256-color (8bpp) text BG.
+                let mut i = 0usize;
+                let mut xpos = xoff;
+                while i < 256 {
+                    let tm = (tilemap_addr
+                        + (((xpos & 0xF8) >> 2) + ((xpos & wide_x_mask) << 3)) as usize)
+                        & bgmask;
+                    let curtile = read_u16_slice(bgvram, tm);
+                    let ty = if (curtile & (1 << 11)) != 0 { 7 - y_in_tile } else { y_in_tile };
+                    let pixels_addr = (tileset_addr
+                        + (usize::from(curtile & 0x03FF) << 6)
+                        + ((ty as usize) << 3))
+                        & (bgmask & !7);
+                    let mut row = u64::from_le_bytes(
+                        bgvram[pixels_addr..pixels_addr + 8].try_into().unwrap(),
+                    );
+                    let x_in_tile = (xpos & 7) as usize;
+                    let count = (8 - x_in_tile).min(256 - i);
+
+                    if row != 0 {
+                        if (curtile & (1 << 10)) != 0 {
+                            row = row.swap_bytes();
+                        }
+                        row >>= x_in_tile * 8;
+                        let curpal = if extpal {
+                            let base = ext_slot_off + usize::from(curtile >> 12) * 512;
+                            &ext_pal_all[base..base + 512]
+                        } else {
+                            &vram.palette[pal_base..pal_base + 512]
+                        };
+                        if no_window {
+                            for k in 0..count {
+                                let color = (row & 0xFF) as usize;
+                                row >>= 8;
+                                if color != 0 {
+                                    let c16 = read_u16_slice(curpal, color * 2);
+                                    let idx = i + k;
+                                    bot[idx] = top[idx];
+                                    top[idx] = rgb15_to_18(c16) | flag;
+                                }
+                            }
+                        } else {
+                            for k in 0..count {
+                                let color = (row & 0xFF) as usize;
+                                row >>= 8;
+                                let idx = i + k;
+                                if color != 0 && (win_mask[idx] & win_bit) != 0 {
+                                    let c16 = read_u16_slice(curpal, color * 2);
+                                    bot[idx] = top[idx];
+                                    top[idx] = rgb15_to_18(c16) | flag;
+                                }
+                            }
+                        }
+                    }
+
+                    i += count;
+                    xpos = xpos.wrapping_add(count as u32);
+                }
+            } else {
+                // Fast tile-at-a-time 16-color (4bpp) text BG.
+                let pal_all = &vram.palette[..];
+                let mut i = 0usize;
+                let mut xpos = xoff;
+                while i < 256 {
+                    let tm = (tilemap_addr
+                        + (((xpos & 0xF8) >> 2) + ((xpos & wide_x_mask) << 3)) as usize)
+                        & bgmask;
+                    let curtile = read_u16_slice(bgvram, tm);
+                    let ty = if (curtile & (1 << 11)) != 0 { 7 - y_in_tile } else { y_in_tile };
+                    let pixels_addr = (tileset_addr
+                        + (usize::from(curtile & 0x03FF) << 5)
+                        + ((ty as usize) << 2))
+                        & (bgmask & !3);
+                    let mut row = u32::from_le_bytes(
+                        bgvram[pixels_addr..pixels_addr + 4].try_into().unwrap(),
+                    );
+                    let x_in_tile = (xpos & 7) as usize;
+                    let count = (8 - x_in_tile).min(256 - i);
+
+                    if row != 0 {
+                        if (curtile & (1 << 10)) != 0 {
+                            row = row.swap_bytes();
+                            row = ((row & 0x0F0F_0F0F) << 4) | ((row & 0xF0F0_F0F0) >> 4);
+                        }
+                        row >>= x_in_tile * 4;
+                        let curpal_off = pal_base + (usize::from(curtile & 0xF000) >> 7);
+                        let curpal = &pal_all[curpal_off..curpal_off + 32];
+                        if no_window {
+                            for k in 0..count {
+                                let color = (row & 0xF) as usize;
+                                row >>= 4;
+                                if color != 0 {
+                                    let c16 = read_u16_slice(curpal, color * 2);
+                                    let idx = i + k;
+                                    bot[idx] = top[idx];
+                                    top[idx] = rgb15_to_18(c16) | flag;
+                                }
+                            }
+                        } else {
+                            for k in 0..count {
+                                let color = (row & 0xF) as usize;
+                                row >>= 4;
+                                let idx = i + k;
+                                if color != 0 && (win_mask[idx] & win_bit) != 0 {
+                                    let c16 = read_u16_slice(curpal, color * 2);
+                                    bot[idx] = top[idx];
+                                    top[idx] = rgb15_to_18(c16) | flag;
+                                }
+                            }
+                        }
+                    }
+
+                    i += count;
+                    xpos = xpos.wrapping_add(count as u32);
+                }
+            }
+            return;
+        }
+
+        let mos_tbl = &MOSAIC_TABLE[usize::from(self.bg_mosaic_size[0])];
 
         if (bgcnt & (1 << 7)) != 0 {
             // 256-color text BG.

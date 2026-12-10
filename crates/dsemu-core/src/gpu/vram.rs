@@ -55,6 +55,8 @@ pub struct Vram {
 
     // Per-bank dirty bitfield (256 bits = 128 KB / 512 B).
     dirty_bank: [[u64; 4]; 9],
+    // Bitmask of banks that have any non-zero dirty bit (bits 0..9).
+    dirty_any: u16,
 
     // Cached mappings for each flat view.
     cached_abg: [u32; 0x20],
@@ -119,6 +121,7 @@ impl Vram {
             map_tex_pal: [0; 8],
             map_arm7: [0; 2],
             dirty_bank: [[0; 4]; 9],
+            dirty_any: 0,
             cached_abg: [0x8000; 0x20],
             cached_bbg: [0x8000; 0x8],
             cached_aobj: [0x8000; 0x10],
@@ -196,11 +199,13 @@ impl Vram {
         self.map_vram_i(saved[8]);
         self.reset_cache();
         self.dirty_bank = [[u64::MAX; 4]; 9];
+        self.dirty_any = 0x1FF;
     }
 
     /// Invalidates all flat VRAM caches (used on reset and savestate load).
     pub fn reset_cache(&mut self) {
         self.dirty_bank = [[0; 4]; 9];
+        self.dirty_any = 0;
         self.cached_abg.fill(0x8000);
         self.cached_bbg.fill(0x8000);
         self.cached_aobj.fill(0x8000);
@@ -223,10 +228,11 @@ impl Vram {
         self.flat_tex_pal.fill(0);
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn mark_dirty(&mut self, bank: usize, offset: usize) {
         let blk = offset >> 9;
         self.dirty_bank[bank][blk >> 6] |= 1u64 << (blk & 63);
+        self.dirty_any |= 1u16 << bank;
     }
 
     /// Maps `VRAMCNT_A` (bank 0) or `VRAMCNT_B` (bank 1).
@@ -958,9 +964,11 @@ impl Vram {
 
     /// Synchronizes one flat VRAM mirror against `current_maps` and per-bank dirty bits.
     /// Returns `true` if any 512-byte block changed.
+    #[allow(clippy::too_many_arguments)]
     fn sync_flat(
         banks: &[Box<[u8]>; 9],
         dirty_bank: &mut [[u64; 4]; 9],
+        dirty_any: &mut u16,
         flat: &mut [u8],
         current_maps: &[u32],
         cached_maps: &mut [u32],
@@ -970,11 +978,12 @@ impl Vram {
         let blocks_per_slot = granularity / VRAM_DIRTY_GRANULARITY;
         let mut changed = false;
         let mut banks_to_clear = 0u32;
+        let any_dirty = u32::from(*dirty_any);
+        let mask_override = ext_mask_override.unwrap_or(usize::MAX);
 
         for (slot, (&cur_map, cached)) in
             current_maps.iter().zip(cached_maps.iter_mut()).enumerate()
         {
-            let slot_base = slot * granularity;
             let remapped = cur_map != *cached;
             if remapped {
                 *cached = cur_map;
@@ -983,60 +992,124 @@ impl Vram {
 
             if cur_map == 0 {
                 if remapped {
+                    let slot_base = slot * granularity;
                     flat[slot_base..slot_base + granularity].fill(0);
                     changed = true;
                 }
                 continue;
             }
 
+            if !remapped && (cur_map & any_dirty) == 0 {
+                continue;
+            }
+
+            let slot_base = slot * granularity;
             let unique = (cur_map & (cur_map - 1)) == 0;
-            for blk_in_slot in 0..blocks_per_slot {
-                let off = slot_base + blk_in_slot * VRAM_DIRTY_GRANULARITY;
-                let mut is_dirty = remapped;
-                if !is_dirty {
-                    let mut m = cur_map;
-                    while m != 0 {
-                        let bank = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        let bank_mask = VRAM_MASKS[bank] & ext_mask_override.unwrap_or(usize::MAX);
-                        let bank_blk = (off & bank_mask) >> 9;
-                        if (dirty_bank[bank][bank_blk >> 6] & (1u64 << (bank_blk & 63))) != 0 {
-                            is_dirty = true;
-                            break;
+            if unique {
+                let bank = cur_map.trailing_zeros() as usize;
+                let bank_mask = VRAM_MASKS[bank] & mask_override;
+                let bank_data = &banks[bank];
+
+                if remapped {
+                    changed = true;
+                    if bank_mask + 1 >= granularity {
+                        let boff = slot_base & bank_mask;
+                        flat[slot_base..slot_base + granularity]
+                            .copy_from_slice(&bank_data[boff..boff + granularity]);
+                    } else {
+                        for blk_in_slot in 0..blocks_per_slot {
+                            let off = slot_base + blk_in_slot * VRAM_DIRTY_GRANULARITY;
+                            let boff = off & bank_mask;
+                            flat[off..off + VRAM_DIRTY_GRANULARITY]
+                                .copy_from_slice(&bank_data[boff..boff + VRAM_DIRTY_GRANULARITY]);
                         }
                     }
-                }
-                if !is_dirty {
                     continue;
                 }
-                changed = true;
-                let dst = &mut flat[off..off + VRAM_DIRTY_GRANULARITY];
-                if unique {
-                    let bank = cur_map.trailing_zeros() as usize;
-                    let bank_mask = VRAM_MASKS[bank] & ext_mask_override.unwrap_or(usize::MAX);
-                    let boff = off & bank_mask;
-                    dst.copy_from_slice(&banks[bank][boff..boff + VRAM_DIRTY_GRANULARITY]);
-                } else {
-                    dst.fill(0);
+
+                // Coalesce contiguous dirty 512-byte blocks within this slot.
+                let db = &dirty_bank[bank];
+                let mut blk = 0usize;
+                while blk < blocks_per_slot {
+                    let off = slot_base + blk * VRAM_DIRTY_GRANULARITY;
+                    let bank_blk = (off & bank_mask) >> 9;
+                    if (db[bank_blk >> 6] & (1u64 << (bank_blk & 63))) == 0 {
+                        blk += 1;
+                        continue;
+                    }
+                    let start_blk = blk;
+                    let start_boff = off & bank_mask;
+                    blk += 1;
+                    // Extend run while consecutive blocks are dirty and contiguous in bank.
+                    while blk < blocks_per_slot {
+                        let next_off = slot_base + blk * VRAM_DIRTY_GRANULARITY;
+                        let next_boff = next_off & bank_mask;
+                        if next_boff != start_boff + (blk - start_blk) * VRAM_DIRTY_GRANULARITY {
+                            break;
+                        }
+                        let nb = next_boff >> 9;
+                        if (db[nb >> 6] & (1u64 << (nb & 63))) == 0 {
+                            break;
+                        }
+                        blk += 1;
+                    }
+                    let run_bytes = (blk - start_blk) * VRAM_DIRTY_GRANULARITY;
+                    let start_off = slot_base + start_blk * VRAM_DIRTY_GRANULARITY;
+                    flat[start_off..start_off + run_bytes]
+                        .copy_from_slice(&bank_data[start_boff..start_boff + run_bytes]);
+                    changed = true;
+                }
+            } else {
+                for blk_in_slot in 0..blocks_per_slot {
+                    let off = slot_base + blk_in_slot * VRAM_DIRTY_GRANULARITY;
+                    let mut is_dirty = remapped;
+                    if !is_dirty {
+                        let mut m = cur_map & any_dirty;
+                        while m != 0 {
+                            let bank = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let bank_mask = VRAM_MASKS[bank] & mask_override;
+                            let bank_blk = (off & bank_mask) >> 9;
+                            if (dirty_bank[bank][bank_blk >> 6] & (1u64 << (bank_blk & 63))) != 0 {
+                                is_dirty = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !is_dirty {
+                        continue;
+                    }
+                    changed = true;
+                    let dst = &mut flat[off..off + VRAM_DIRTY_GRANULARITY];
                     let mut m = cur_map;
+                    let first_bank = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let first_boff = off & (VRAM_MASKS[first_bank] & mask_override);
+                    dst.copy_from_slice(
+                        &banks[first_bank][first_boff..first_boff + VRAM_DIRTY_GRANULARITY],
+                    );
                     while m != 0 {
                         let bank = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let bank_mask = VRAM_MASKS[bank] & ext_mask_override.unwrap_or(usize::MAX);
-                        let boff = off & bank_mask;
+                        let boff = off & (VRAM_MASKS[bank] & mask_override);
                         let src = &banks[bank][boff..boff + VRAM_DIRTY_GRANULARITY];
-                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                            *d |= s;
+                        for (d, s) in
+                            dst.as_chunks_mut::<8>().0.iter_mut().zip(src.as_chunks::<8>().0)
+                        {
+                            let v = u64::from_ne_bytes(*d) | u64::from_ne_bytes(*s);
+                            *d = v.to_ne_bytes();
                         }
                     }
                 }
             }
         }
 
-        while banks_to_clear != 0 {
-            let bank = banks_to_clear.trailing_zeros() as usize;
-            banks_to_clear &= banks_to_clear - 1;
+        let mut to_clear = banks_to_clear & any_dirty;
+        while to_clear != 0 {
+            let bank = to_clear.trailing_zeros() as usize;
+            to_clear &= to_clear - 1;
             dirty_bank[bank] = [0; 4];
+            *dirty_any &= !(1u16 << bank);
         }
 
         changed
@@ -1047,6 +1120,7 @@ impl Vram {
         Self::sync_flat(
             &self.banks,
             &mut self.dirty_bank,
+            &mut self.dirty_any,
             &mut self.flat_abg[..],
             &self.map_abg,
             &mut self.cached_abg,
@@ -1056,18 +1130,17 @@ impl Vram {
         Self::sync_flat(
             &self.banks,
             &mut self.dirty_bank,
+            &mut self.dirty_any,
             &mut self.flat_abg_ext_pal[..],
             &self.map_abg_ext_pal,
             &mut self.cached_abg_ext_pal,
             8 * 1024,
             Some(0x7FFF),
         );
-        // Note: AOBJExtPal uses banks F/G (mask 0x1FFF for 8 KB) matching GPU.h ReadVRAM_AOBJExtPal.
-        // In GPU.cpp MapVRAM_FG, bank F is bit 5 and bank G is bit 6.
-        // Wait: GPU.h line 740 checks bits 4/5 (Wait: let's match MapVRAM_FG where F=1<<5, G=1<<6!).
         Self::sync_flat(
             &self.banks,
             &mut self.dirty_bank,
+            &mut self.dirty_any,
             &mut self.flat_aobj_ext_pal[..],
             &self.map_aobj_ext_pal,
             &mut self.cached_aobj_ext_pal,
@@ -1081,6 +1154,7 @@ impl Vram {
         Self::sync_flat(
             &self.banks,
             &mut self.dirty_bank,
+            &mut self.dirty_any,
             &mut self.flat_bbg[..],
             &self.map_bbg,
             &mut self.cached_bbg,
@@ -1090,6 +1164,7 @@ impl Vram {
         Self::sync_flat(
             &self.banks,
             &mut self.dirty_bank,
+            &mut self.dirty_any,
             &mut self.flat_bbg_ext_pal[..],
             &self.map_bbg_ext_pal,
             &mut self.cached_bbg_ext_pal,
@@ -1099,6 +1174,7 @@ impl Vram {
         Self::sync_flat(
             &self.banks,
             &mut self.dirty_bank,
+            &mut self.dirty_any,
             &mut self.flat_bobj_ext_pal[..],
             &self.map_bobj_ext_pal,
             &mut self.cached_bobj_ext_pal,
@@ -1112,6 +1188,7 @@ impl Vram {
         Self::sync_flat(
             &self.banks,
             &mut self.dirty_bank,
+            &mut self.dirty_any,
             &mut self.flat_aobj[..],
             &self.map_aobj,
             &mut self.cached_aobj,
@@ -1125,6 +1202,7 @@ impl Vram {
         Self::sync_flat(
             &self.banks,
             &mut self.dirty_bank,
+            &mut self.dirty_any,
             &mut self.flat_bobj[..],
             &self.map_bobj,
             &mut self.cached_bobj,
@@ -1138,6 +1216,7 @@ impl Vram {
         let t = Self::sync_flat(
             &self.banks,
             &mut self.dirty_bank,
+            &mut self.dirty_any,
             &mut self.flat_texture[..],
             &self.map_texture,
             &mut self.cached_texture,
@@ -1147,6 +1226,7 @@ impl Vram {
         let p = Self::sync_flat(
             &self.banks,
             &mut self.dirty_bank,
+            &mut self.dirty_any,
             &mut self.flat_tex_pal[..],
             &self.map_tex_pal,
             &mut self.cached_tex_pal,
