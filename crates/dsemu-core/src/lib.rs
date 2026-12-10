@@ -9,17 +9,21 @@
 
 pub mod arm;
 pub mod bios;
+pub mod bus;
 pub mod cart;
 pub mod dma;
 pub mod fifo;
 pub mod gpu;
 pub mod ipc;
 pub mod math;
+pub mod nds;
 pub mod rtc;
 pub mod scheduler;
 pub mod spi;
 pub mod spu;
 pub mod timers;
+
+pub use nds::Nds;
 
 /// Top-level emulator configuration options.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

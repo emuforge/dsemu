@@ -546,6 +546,14 @@ impl SpuCaptureUnit {
     }
 }
 
+/// Memory access interface used by [`Spu::mix`] for DMA reads and sound capture writes.
+pub trait SpuBus {
+    /// Reads a 32-bit word from the ARM7 address space.
+    fn read32(&self, addr: u32) -> u32;
+    /// Writes a 32-bit word to the ARM7 address space (sound capture).
+    fn write32(&mut self, addr: u32, val: u32);
+}
+
 /// Nintendo DS SPU with 16 channels, 2 capture units, and deterministic 48 kHz resampler.
 #[derive(Clone, Debug)]
 pub struct Spu {
@@ -627,24 +635,20 @@ impl Spu {
 
     /// Runs one SPU mix tick (`spu_cycles` at 16 MHz), pushes resampled 48 kHz stereo output,
     /// and reschedules `EventId::Spu`.
-    pub fn mix<R, W>(
+    pub fn mix<B: SpuBus>(
         &mut self,
         spu_cycles: u32,
-        mut read32: R,
-        mut write32: W,
+        bus: &mut B,
         sched: &mut Scheduler,
         now: u64,
-    ) -> Option<u64>
-    where
-        R: FnMut(u32) -> u32,
-        W: FnMut(u32, u32),
-    {
+    ) -> Option<u64> {
         let mut left = 0i32;
         let mut right = 0i32;
         let mut left_out = 0i32;
         let mut right_out = 0i32;
 
         if (self.cnt & (1 << 15)) != 0 {
+            let mut read32 = |addr: u32| bus.read32(addr);
             let ch0 = self.channels[0].do_run(spu_cycles, &mut read32);
             let ch1 = self.channels[1].do_run(spu_cycles, &mut read32);
             let ch2 = self.channels[2].do_run(spu_cycles, &mut read32);
@@ -665,6 +669,7 @@ impl Spu {
                 ch.pan_output(s, &mut left, &mut right);
             }
 
+            let mut write32 = |addr: u32, val: u32| bus.write32(addr, val);
             if (self.capture[0].cnt & 0x80) != 0 {
                 let val = (left >> 8).clamp(-0x8000, 0x7FFF);
                 self.capture[0].run(spu_cycles, val, &mut write32);
@@ -942,8 +947,16 @@ mod tests {
         spu.write16(0x0400_0488, 0xFE00); // timer reload
         spu.write32(0x0400_0480, (1 << 31) | (3 << 29) | (3 << 24) | (64 << 16) | 127);
 
+        struct DummySpuBus;
+        impl SpuBus for DummySpuBus {
+            fn read32(&self, _addr: u32) -> u32 {
+                0
+            }
+            fn write32(&mut self, _addr: u32, _val: u32) {}
+        }
+        let mut bus = DummySpuBus;
         for _ in 0..546 {
-            spu.mix(512, |_| 0, |_, _| {}, &mut sched, 0);
+            spu.mix(512, &mut bus, &mut sched, 0);
         }
         // ~1 frame of 48 kHz stereo audio (~800 stereo frames = ~1600 i16 samples).
         assert!(spu.output_samples.len() > 1500);

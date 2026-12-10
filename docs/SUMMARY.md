@@ -9,4 +9,7 @@
   - [Timing, Timers, DMA, and IPC](hw/timing.md)
   - [FreeBIOS, SPI Firmware, and RTC](hw/bios.md)
   - [Slot-1 Cartridges and Save Memory](hw/cartridges.md)
+  - [2D Graphics, VRAM, and Display Timing](hw/video.md)
+  - [3D Geometry Engine and Software Rasterizer](hw/gpu3d.md)
+  - [Sound Processing Unit (SPU)](hw/audio.md)
 - [Development](development.md)
