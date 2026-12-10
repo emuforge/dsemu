@@ -3903,29 +3903,31 @@ impl ArmBus for Bus {
         (self.ime[cpu] & 1) != 0
     }
 
-    #[inline]
+    #[inline(always)]
     fn irq_pending(&self, cpu: usize) -> bool {
         (self.ime[cpu] & 1) != 0 && (self.ie[cpu] & self.if_reg[cpu]) != 0
     }
 
-    #[inline]
+    #[inline(always)]
     fn take_halt_req(&mut self, cpu: usize) -> u8 {
         let v = self.halt_req[cpu];
-        self.halt_req[cpu] = 0;
+        if v != 0 {
+            self.halt_req[cpu] = 0;
+        }
         v
     }
 
-    #[inline]
+    #[inline(always)]
     fn cpu_timestamp(&self, cpu: usize) -> u64 {
         self.cpu_timestamp[cpu]
     }
 
-    #[inline]
+    #[inline(always)]
     fn set_cpu_timestamp(&mut self, cpu: usize, ts: u64) {
         self.cpu_timestamp[cpu] = ts;
     }
 
-    #[inline]
+    #[inline(always)]
     fn cpu_target(&self, cpu: usize) -> u64 {
         self.cpu_target[cpu]
     }

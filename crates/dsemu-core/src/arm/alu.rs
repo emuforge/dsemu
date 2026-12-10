@@ -38,171 +38,35 @@ fn overflow_sbc(a: u32, b: u32, borrow: u32) -> bool {
     i64::from(res as i32) != full
 }
 
-/// Evaluates ARM barrel-shifter operand 2 and optionally updates `CPSR.C`.
-/// Returns `(op2, extra_internal_cycles)`.
-#[inline]
-fn eval_op2<C: ArmCore>(cpu: &mut C, set_shift_carry: bool) -> (u32, i32) {
-    let instr = cpu.state().cur_instr;
-    if (instr & (1 << 25)) != 0 {
-        let rot = (instr >> 7) & 0x1E;
-        let b = (instr & 0xFF).rotate_right(rot);
-        if set_shift_carry && rot != 0 {
-            cpu.state_mut().set_c((b & 0x8000_0000) != 0);
-        }
-        return (b, 0);
-    }
-
-    let rm_idx = (instr & 0xF) as usize;
-    let mut b = cpu.state().r[rm_idx];
-    let shift_type = (instr >> 5) & 0x3;
-
-    if (instr & (1 << 4)) == 0 {
-        // Immediate shift
-        let s = (instr >> 7) & 0x1F;
-        match shift_type {
-            0 => {
-                if s > 0 {
-                    if set_shift_carry {
-                        cpu.state_mut().set_c((b & (1u32 << (32 - s))) != 0);
-                    }
-                    b <<= s;
-                }
-            }
-            1 => {
-                if s == 0 {
-                    if set_shift_carry {
-                        cpu.state_mut().set_c((b & 0x8000_0000) != 0);
-                    }
-                    b = 0;
-                } else {
-                    if set_shift_carry {
-                        cpu.state_mut().set_c((b & (1u32 << (s - 1))) != 0);
-                    }
-                    b >>= s;
-                }
-            }
-            2 => {
-                if s == 0 {
-                    if set_shift_carry {
-                        cpu.state_mut().set_c((b & 0x8000_0000) != 0);
-                    }
-                    b = ((b as i32) >> 31) as u32;
-                } else {
-                    if set_shift_carry {
-                        cpu.state_mut().set_c((b & (1u32 << (s - 1))) != 0);
-                    }
-                    b = ((b as i32) >> s) as u32;
-                }
-            }
-            _ => {
-                if s == 0 {
-                    let new_c = (b & 1) != 0;
-                    let old_c = (cpu.state().cpsr & 0x2000_0000) << 2;
-                    b = (b >> 1) | old_c;
-                    if set_shift_carry {
-                        cpu.state_mut().set_c(new_c);
-                    }
-                } else {
-                    if set_shift_carry {
-                        cpu.state_mut().set_c((b & (1u32 << (s - 1))) != 0);
-                    }
-                    b = b.rotate_right(s);
-                }
-            }
-        }
-        (b, 0)
-    } else {
-        // Register shift
-        if rm_idx == 15 {
-            b = b.wrapping_add(4);
-        }
-        let s = cpu.state().r[((instr >> 8) & 0xF) as usize] & 0xFF;
-        match shift_type {
-            0 => {
-                if s > 31 {
-                    if set_shift_carry {
-                        cpu.state_mut().set_c(s == 32 && (b & 1) != 0);
-                    }
-                    b = 0;
-                } else if s > 0 {
-                    if set_shift_carry {
-                        cpu.state_mut().set_c((b & (1u32 << (32 - s))) != 0);
-                    }
-                    b <<= s;
-                }
-            }
-            1 => {
-                if s > 31 {
-                    if set_shift_carry {
-                        cpu.state_mut().set_c(s == 32 && (b & 0x8000_0000) != 0);
-                    }
-                    b = 0;
-                } else if s > 0 {
-                    if set_shift_carry {
-                        cpu.state_mut().set_c((b & (1u32 << (s - 1))) != 0);
-                    }
-                    b >>= s;
-                }
-            }
-            2 => {
-                if s > 31 {
-                    if set_shift_carry {
-                        cpu.state_mut().set_c((b & 0x8000_0000) != 0);
-                    }
-                    b = ((b as i32) >> 31) as u32;
-                } else if s > 0 {
-                    if set_shift_carry {
-                        cpu.state_mut().set_c((b & (1u32 << (s - 1))) != 0);
-                    }
-                    b = ((b as i32) >> s) as u32;
-                }
-            }
-            _ => {
-                if s > 0 && set_shift_carry {
-                    cpu.state_mut().set_c((b & (1u32 << ((s - 1) & 31))) != 0);
-                }
-                b = b.rotate_right(s & 0x1F);
-            }
-        }
-        (b, 1)
-    }
-}
-
-/// ARM data-processing ALU instruction (`AND`, `EOR`, `SUB`, `RSB`, `ADD`, `ADC`, `SBC`, `RSC`,
-/// `TST`, `TEQ`, `CMP`, `CMN`, `ORR`, `MOV`, `BIC`, `MVN`).
-pub fn a_alu<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
-    let instr = cpu.state().cur_instr;
-    let opcode = (instr >> 21) & 0xF;
-    let set_flags = (instr & (1 << 20)) != 0;
+#[inline(always)]
+fn eval_alu_op<C: ArmCore, B: ArmBus, const OP: u8, const S: bool, const EXTRA_C: i32>(
+    cpu: &mut C,
+    bus: &mut B,
+    instr: u32,
+    b: u32,
+) {
     let rn = ((instr >> 16) & 0xF) as usize;
     let rd = ((instr >> 12) & 0xF) as usize;
-
-    let logical_op = matches!(opcode, 0 | 1 | 8 | 9 | 12 | 13 | 14 | 15);
-    let (b, extra_c) = eval_op2(cpu, set_flags && logical_op);
     let a = cpu.state().r[rn];
 
-    let mut write_rd = true;
-    let res = match opcode {
+    let res = match OP {
         0 => {
-            // AND
             let r = a & b;
-            if set_flags {
+            if S {
                 cpu.state_mut().set_nz((r & 0x8000_0000) != 0, r == 0);
             }
             r
         }
         1 => {
-            // EOR
             let r = a ^ b;
-            if set_flags {
+            if S {
                 cpu.state_mut().set_nz((r & 0x8000_0000) != 0, r == 0);
             }
             r
         }
         2 => {
-            // SUB
             let r = a.wrapping_sub(b);
-            if set_flags {
+            if S {
                 cpu.state_mut().set_nzcv(
                     (r & 0x8000_0000) != 0,
                     r == 0,
@@ -213,9 +77,8 @@ pub fn a_alu<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
             r
         }
         3 => {
-            // RSB
             let r = b.wrapping_sub(a);
-            if set_flags {
+            if S {
                 cpu.state_mut().set_nzcv(
                     (r & 0x8000_0000) != 0,
                     r == 0,
@@ -226,9 +89,8 @@ pub fn a_alu<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
             r
         }
         4 => {
-            // ADD
             let r = a.wrapping_add(b);
-            if set_flags {
+            if S {
                 cpu.state_mut().set_nzcv(
                     (r & 0x8000_0000) != 0,
                     r == 0,
@@ -239,11 +101,10 @@ pub fn a_alu<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
             r
         }
         5 => {
-            // ADC
             let carry = u32::from((cpu.state().cpsr & 0x2000_0000) != 0);
             let tmp = a.wrapping_add(b);
             let r = tmp.wrapping_add(carry);
-            if set_flags {
+            if S {
                 cpu.state_mut().set_nzcv(
                     (r & 0x8000_0000) != 0,
                     r == 0,
@@ -254,11 +115,10 @@ pub fn a_alu<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
             r
         }
         6 => {
-            // SBC
             let borrow = u32::from((cpu.state().cpsr & 0x2000_0000) == 0);
             let tmp = a.wrapping_sub(b);
             let r = tmp.wrapping_sub(borrow);
-            if set_flags {
+            if S {
                 cpu.state_mut().set_nzcv(
                     (r & 0x8000_0000) != 0,
                     r == 0,
@@ -269,11 +129,10 @@ pub fn a_alu<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
             r
         }
         7 => {
-            // RSC
             let borrow = u32::from((cpu.state().cpsr & 0x2000_0000) == 0);
             let tmp = b.wrapping_sub(a);
             let r = tmp.wrapping_sub(borrow);
-            if set_flags {
+            if S {
                 cpu.state_mut().set_nzcv(
                     (r & 0x8000_0000) != 0,
                     r == 0,
@@ -284,22 +143,16 @@ pub fn a_alu<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
             r
         }
         8 => {
-            // TST
-            write_rd = false;
             let r = a & b;
             cpu.state_mut().set_nz((r & 0x8000_0000) != 0, r == 0);
             r
         }
         9 => {
-            // TEQ
-            write_rd = false;
             let r = a ^ b;
             cpu.state_mut().set_nz((r & 0x8000_0000) != 0, r == 0);
             r
         }
         10 => {
-            // CMP
-            write_rd = false;
             let r = a.wrapping_sub(b);
             cpu.state_mut().set_nzcv(
                 (r & 0x8000_0000) != 0,
@@ -310,8 +163,6 @@ pub fn a_alu<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
             r
         }
         11 => {
-            // CMN
-            write_rd = false;
             let r = a.wrapping_add(b);
             cpu.state_mut().set_nzcv(
                 (r & 0x8000_0000) != 0,
@@ -322,47 +173,43 @@ pub fn a_alu<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
             r
         }
         12 => {
-            // ORR
             let r = a | b;
-            if set_flags {
+            if S {
                 cpu.state_mut().set_nz((r & 0x8000_0000) != 0, r == 0);
             }
             r
         }
         13 => {
-            // MOV
-            if set_flags {
+            if S {
                 cpu.state_mut().set_nz((b & 0x8000_0000) != 0, b == 0);
             }
             b
         }
         14 => {
-            // BIC
             let r = a & !b;
-            if set_flags {
+            if S {
                 cpu.state_mut().set_nz((r & 0x8000_0000) != 0, r == 0);
             }
             r
         }
         _ => {
-            // MVN
             let r = !b;
-            if set_flags {
+            if S {
                 cpu.state_mut().set_nz((r & 0x8000_0000) != 0, r == 0);
             }
             r
         }
     };
 
-    if extra_c != 0 {
-        cpu.add_cycles_ci(bus, extra_c);
+    if EXTRA_C != 0 {
+        cpu.add_cycles_ci(bus, EXTRA_C);
     } else {
         cpu.add_cycles_c(bus);
     }
 
-    if write_rd {
+    if !(8..=11).contains(&OP) {
         if rd == 15 {
-            if set_flags {
+            if S {
                 cpu.jump_to(bus, res, true);
             } else {
                 cpu.jump_to(bus, res & !1, false);
@@ -371,6 +218,146 @@ pub fn a_alu<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
             cpu.state_mut().r[rd] = res;
         }
     }
+}
+
+#[inline(always)]
+const fn is_logical_op(op: u8) -> bool {
+    matches!(op, 0 | 1 | 8 | 9 | 12 | 13 | 14 | 15)
+}
+
+/// Specialized ARM immediate data-processing ALU instruction.
+pub fn a_alu_imm<C: ArmCore, B: ArmBus, const OP: u8, const S: bool>(cpu: &mut C, bus: &mut B) {
+    let instr = cpu.state().cur_instr;
+    let rot = (instr >> 7) & 0x1E;
+    let b = (instr & 0xFF).rotate_right(rot);
+    if S && is_logical_op(OP) && rot != 0 {
+        cpu.state_mut().set_c((b & 0x8000_0000) != 0);
+    }
+    eval_alu_op::<C, B, OP, S, 0>(cpu, bus, instr, b);
+}
+
+/// Specialized ARM register + immediate-shift data-processing ALU instruction.
+pub fn a_alu_reg_imm<C: ArmCore, B: ArmBus, const OP: u8, const S: bool, const SHIFT: u8>(
+    cpu: &mut C,
+    bus: &mut B,
+) {
+    let instr = cpu.state().cur_instr;
+    let mut b = cpu.state().r[(instr & 0xF) as usize];
+    let s = (instr >> 7) & 0x1F;
+    let set_shift_carry = S && is_logical_op(OP);
+    match SHIFT {
+        0 => {
+            if s > 0 {
+                if set_shift_carry {
+                    cpu.state_mut().set_c((b & (1u32 << (32 - s))) != 0);
+                }
+                b <<= s;
+            }
+        }
+        1 => {
+            if s == 0 {
+                if set_shift_carry {
+                    cpu.state_mut().set_c((b & 0x8000_0000) != 0);
+                }
+                b = 0;
+            } else {
+                if set_shift_carry {
+                    cpu.state_mut().set_c((b & (1u32 << (s - 1))) != 0);
+                }
+                b >>= s;
+            }
+        }
+        2 => {
+            if s == 0 {
+                if set_shift_carry {
+                    cpu.state_mut().set_c((b & 0x8000_0000) != 0);
+                }
+                b = ((b as i32) >> 31) as u32;
+            } else {
+                if set_shift_carry {
+                    cpu.state_mut().set_c((b & (1u32 << (s - 1))) != 0);
+                }
+                b = ((b as i32) >> s) as u32;
+            }
+        }
+        _ => {
+            if s == 0 {
+                let new_c = (b & 1) != 0;
+                let old_c = (cpu.state().cpsr & 0x2000_0000) << 2;
+                b = (b >> 1) | old_c;
+                if set_shift_carry {
+                    cpu.state_mut().set_c(new_c);
+                }
+            } else {
+                if set_shift_carry {
+                    cpu.state_mut().set_c((b & (1u32 << (s - 1))) != 0);
+                }
+                b = b.rotate_right(s);
+            }
+        }
+    }
+    eval_alu_op::<C, B, OP, S, 0>(cpu, bus, instr, b);
+}
+
+/// Specialized ARM register + register-shift data-processing ALU instruction.
+pub fn a_alu_reg_reg<C: ArmCore, B: ArmBus, const OP: u8, const S: bool>(cpu: &mut C, bus: &mut B) {
+    let instr = cpu.state().cur_instr;
+    let rm_idx = (instr & 0xF) as usize;
+    let mut b = cpu.state().r[rm_idx];
+    if rm_idx == 15 {
+        b = b.wrapping_add(4);
+    }
+    let s = cpu.state().r[((instr >> 8) & 0xF) as usize] & 0xFF;
+    let shift_type = (instr >> 5) & 0x3;
+    let set_shift_carry = S && is_logical_op(OP);
+    match shift_type {
+        0 => {
+            if s > 31 {
+                if set_shift_carry {
+                    cpu.state_mut().set_c(s == 32 && (b & 1) != 0);
+                }
+                b = 0;
+            } else if s > 0 {
+                if set_shift_carry {
+                    cpu.state_mut().set_c((b & (1u32 << (32 - s))) != 0);
+                }
+                b <<= s;
+            }
+        }
+        1 => {
+            if s > 31 {
+                if set_shift_carry {
+                    cpu.state_mut().set_c(s == 32 && (b & 0x8000_0000) != 0);
+                }
+                b = 0;
+            } else if s > 0 {
+                if set_shift_carry {
+                    cpu.state_mut().set_c((b & (1u32 << (s - 1))) != 0);
+                }
+                b >>= s;
+            }
+        }
+        2 => {
+            if s > 31 {
+                if set_shift_carry {
+                    cpu.state_mut().set_c((b & 0x8000_0000) != 0);
+                }
+                b = ((b as i32) >> 31) as u32;
+            } else if s > 0 {
+                if set_shift_carry {
+                    cpu.state_mut().set_c((b & (1u32 << (s - 1))) != 0);
+                }
+                b = ((b as i32) >> s) as u32;
+            }
+        }
+        _ => {
+            if s > 0 && set_shift_carry {
+                cpu.state_mut().set_c((b & (1u32 << ((s - 1) & 31))) != 0);
+            }
+            b = b.rotate_right(s & 0x1F);
+        }
+    }
+    eval_alu_op::<C, B, OP, S, 1>(cpu, bus, instr, b);
 }
 
 fn arm7_mul_cycles_signed(rs: u32, base: i32) -> i32 {
@@ -398,7 +385,7 @@ fn arm7_mul_cycles_unsigned(rs: u32, base: i32) -> i32 {
 }
 
 /// ARM `MUL`.
-pub fn a_mul<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn a_mul<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let rm = cpu.state().r[(instr & 0xF) as usize];
     let rs = cpu.state().r[((instr >> 8) & 0xF) as usize];
@@ -416,7 +403,7 @@ pub fn a_mul<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// ARM `MLA`.
-pub fn a_mla<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn a_mla<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let rm = cpu.state().r[(instr & 0xF) as usize];
     let rs = cpu.state().r[((instr >> 8) & 0xF) as usize];
@@ -435,7 +422,7 @@ pub fn a_mla<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// ARM `UMULL`.
-pub fn a_umull<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn a_umull<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let rm = cpu.state().r[(instr & 0xF) as usize];
     let rs = cpu.state().r[((instr >> 8) & 0xF) as usize];
@@ -455,7 +442,7 @@ pub fn a_umull<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// ARM `UMLAL`.
-pub fn a_umlal<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn a_umlal<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let rm = cpu.state().r[(instr & 0xF) as usize];
     let rs = cpu.state().r[((instr >> 8) & 0xF) as usize];
@@ -478,7 +465,7 @@ pub fn a_umlal<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// ARM `SMULL`.
-pub fn a_smull<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn a_smull<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let rm = cpu.state().r[(instr & 0xF) as usize];
     let rs = cpu.state().r[((instr >> 8) & 0xF) as usize];
@@ -497,7 +484,7 @@ pub fn a_smull<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// ARM `SMLAL`.
-pub fn a_smlal<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn a_smlal<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let rm = cpu.state().r[(instr & 0xF) as usize];
     let rs = cpu.state().r[((instr >> 8) & 0xF) as usize];
@@ -519,7 +506,7 @@ pub fn a_smlal<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// ARMv5TE `SMLAxy`.
-pub fn a_smlaxy<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn a_smlaxy<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     if !cpu.is_arm9() {
         return;
     }
@@ -543,7 +530,7 @@ pub fn a_smlaxy<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// ARMv5TE `SMLAWy`.
-pub fn a_smlawy<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn a_smlawy<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     if !cpu.is_arm9() {
         return;
     }
@@ -564,7 +551,7 @@ pub fn a_smlawy<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// ARMv5TE `SMULxy`.
-pub fn a_smulxy<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn a_smulxy<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     if !cpu.is_arm9() {
         return;
     }
@@ -583,7 +570,7 @@ pub fn a_smulxy<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// ARMv5TE `SMULWy`.
-pub fn a_smulwy<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn a_smulwy<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     if !cpu.is_arm9() {
         return;
     }
@@ -599,7 +586,7 @@ pub fn a_smulwy<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// ARMv5TE `SMLALxy`.
-pub fn a_smlalxy<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn a_smlalxy<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     if !cpu.is_arm9() {
         return;
     }
@@ -720,7 +707,7 @@ pub fn a_qdsub<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
 // ---- THUMB ALU ----
 
 /// Thumb `LSL Rd, Rs, #imm`.
-pub fn t_lsl_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_lsl_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let mut op = cpu.state().r[((instr >> 3) & 7) as usize];
     let s = (instr >> 6) & 0x1F;
@@ -734,7 +721,7 @@ pub fn t_lsl_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// Thumb `LSR Rd, Rs, #imm`.
-pub fn t_lsr_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_lsr_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let mut op = cpu.state().r[((instr >> 3) & 7) as usize];
     let s = (instr >> 6) & 0x1F;
@@ -751,7 +738,7 @@ pub fn t_lsr_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// Thumb `ASR Rd, Rs, #imm`.
-pub fn t_asr_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_asr_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let mut op = cpu.state().r[((instr >> 3) & 7) as usize];
     let s = (instr >> 6) & 0x1F;
@@ -768,7 +755,7 @@ pub fn t_asr_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// Thumb `ADD Rd, Rs, Rn`.
-pub fn t_add_reg_<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_add_reg_<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let a = cpu.state().r[((instr >> 3) & 7) as usize];
     let b = cpu.state().r[((instr >> 6) & 7) as usize];
@@ -784,7 +771,7 @@ pub fn t_add_reg_<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// Thumb `SUB Rd, Rs, Rn`.
-pub fn t_sub_reg_<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_sub_reg_<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let a = cpu.state().r[((instr >> 3) & 7) as usize];
     let b = cpu.state().r[((instr >> 6) & 7) as usize];
@@ -800,7 +787,7 @@ pub fn t_sub_reg_<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// Thumb `ADD Rd, Rs, #imm3`.
-pub fn t_add_imm_<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_add_imm_<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let a = cpu.state().r[((instr >> 3) & 7) as usize];
     let b = (instr >> 6) & 7;
@@ -816,7 +803,7 @@ pub fn t_add_imm_<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// Thumb `SUB Rd, Rs, #imm3`.
-pub fn t_sub_imm_<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_sub_imm_<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let a = cpu.state().r[((instr >> 3) & 7) as usize];
     let b = (instr >> 6) & 7;
@@ -832,7 +819,7 @@ pub fn t_sub_imm_<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// Thumb `MOV Rd, #imm8`.
-pub fn t_mov_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_mov_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let b = instr & 0xFF;
     cpu.state_mut().r[((instr >> 8) & 7) as usize] = b;
@@ -841,7 +828,7 @@ pub fn t_mov_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// Thumb `CMP Rd, #imm8`.
-pub fn t_cmp_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_cmp_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let a = cpu.state().r[((instr >> 8) & 7) as usize];
     let b = instr & 0xFF;
@@ -856,7 +843,7 @@ pub fn t_cmp_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// Thumb `ADD Rd, #imm8`.
-pub fn t_add_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_add_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let rd = ((instr >> 8) & 7) as usize;
     let a = cpu.state().r[rd];
@@ -873,7 +860,7 @@ pub fn t_add_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// Thumb `SUB Rd, #imm8`.
-pub fn t_sub_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_sub_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let rd = ((instr >> 8) & 7) as usize;
     let a = cpu.state().r[rd];
@@ -889,16 +876,15 @@ pub fn t_sub_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
     cpu.add_cycles_c(bus);
 }
 
-/// Thumb register ALU operations (`010000xxxx`).
-pub fn t_alu_reg<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+/// Specialized Thumb register ALU operation (`010000xxxx`).
+pub fn t_alu_reg_op<C: ArmCore, B: ArmBus, const OP: u8>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let rd = (instr & 7) as usize;
     let rs = ((instr >> 3) & 7) as usize;
-    let op = (instr >> 6) & 0xF;
     let a = cpu.state().r[rd];
     let b = cpu.state().r[rs];
 
-    match op {
+    match OP {
         0 => {
             let res = a & b;
             cpu.state_mut().r[rd] = res;
@@ -1081,7 +1067,7 @@ pub fn t_add_hireg<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
 }
 
 /// Thumb `CMP` (high registers).
-pub fn t_cmp_hireg<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_cmp_hireg<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let rd = ((instr & 7) | ((instr >> 4) & 8)) as usize;
     let rs = ((instr >> 3) & 0xF) as usize;
@@ -1112,7 +1098,7 @@ pub fn t_mov_hireg<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
 }
 
 /// Thumb `ADD Rd, PC, #imm`.
-pub fn t_add_pcrel<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_add_pcrel<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let val = (cpu.state().r[15] & !2).wrapping_add((instr & 0xFF) << 2);
     cpu.state_mut().r[((instr >> 8) & 7) as usize] = val;
@@ -1120,7 +1106,7 @@ pub fn t_add_pcrel<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// Thumb `ADD Rd, SP, #imm`.
-pub fn t_add_sprel<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_add_sprel<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let val = cpu.state().r[13].wrapping_add((instr & 0xFF) << 2);
     cpu.state_mut().r[((instr >> 8) & 7) as usize] = val;
@@ -1128,7 +1114,7 @@ pub fn t_add_sprel<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
 }
 
 /// Thumb `ADD/SUB SP, #imm`.
-pub fn t_add_sp<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_add_sp<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let off = (instr & 0x7F) << 2;
     let sp = cpu.state().r[13];

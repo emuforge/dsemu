@@ -463,16 +463,17 @@ impl Arm9 {
             }
 
             let hreq = bus.take_halt_req(0);
-            if hreq != 0 {
-                self.state.halt(hreq);
-            }
-
-            if self.state.halted != 0 {
-                if self.state.halted == 1 && bus.cpu_timestamp(0) < bus.cpu_target(0) {
-                    let target = bus.cpu_target(0);
-                    bus.set_cpu_timestamp(0, target);
+            if (hreq | self.state.halted) != 0 {
+                if hreq != 0 {
+                    self.state.halt(hreq);
                 }
-                break;
+                if self.state.halted != 0 {
+                    if self.state.halted == 1 && bus.cpu_timestamp(0) < bus.cpu_target(0) {
+                        let target = bus.cpu_target(0);
+                        bus.set_cpu_timestamp(0, target);
+                    }
+                    break;
+                }
             }
             if bus.irq_pending(0) {
                 self.trigger_irq(bus);

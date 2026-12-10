@@ -82,7 +82,7 @@ pub fn t_b<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
 }
 
 /// Thumb `BL` / `BLX` prefix (first half).
-pub fn t_bl_long_1<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn t_bl_long_1<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let offset = (((cpu.state().cur_instr & 0x7FF) << 21) as i32) >> 9;
     let pc = cpu.state().r[15];
     cpu.state_mut().r[14] = pc.wrapping_add(offset as u32);

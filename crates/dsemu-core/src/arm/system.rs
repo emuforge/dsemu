@@ -67,21 +67,21 @@ fn msr_common<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B, mut val: u32) {
 }
 
 /// ARM `MSR` (immediate).
-pub fn a_msr_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn a_msr_imm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let val = (instr & 0xFF).rotate_right((instr >> 7) & 0x1E);
     msr_common(cpu, bus, val);
 }
 
 /// ARM `MSR` (register).
-pub fn a_msr_reg<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn a_msr_reg<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let val = cpu.state().r[(instr & 0xF) as usize];
     msr_common(cpu, bus, val);
 }
 
 /// ARM `MRS`.
-pub fn a_mrs<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &B) {
+pub fn a_mrs<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let instr = cpu.state().cur_instr;
     let psr = if (instr & (1 << 22)) != 0 {
         cpu.state().spsr().unwrap_or(cpu.state().cpsr)

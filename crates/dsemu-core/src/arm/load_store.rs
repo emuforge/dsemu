@@ -30,37 +30,34 @@ fn shift_imm_offset(val: u32, shift_type: u32, shift: u32, cpsr: u32) -> u32 {
     }
 }
 
-/// ARM single word/byte load or store (`LDR`, `STR`, `LDRB`, `STRB`).
-pub fn a_wb_ldrstr<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
-    let instr = cpu.state().cur_instr;
-    let is_reg = (instr & (1 << 25)) != 0;
-    let is_pre = (instr & (1 << 24)) != 0;
-    let is_up = (instr & (1 << 23)) != 0;
-    let is_byte = (instr & (1 << 22)) != 0;
-    let is_wb = (instr & (1 << 21)) != 0;
-    let is_load = (instr & (1 << 20)) != 0;
+#[inline(always)]
+fn wb_ldrstr_body<
+    C: ArmCore,
+    B: ArmBus,
+    const IS_LOAD: bool,
+    const IS_BYTE: bool,
+    const IS_PRE: bool,
+    const IS_UP: bool,
+    const IS_WB: bool,
+>(
+    cpu: &mut C,
+    bus: &mut B,
+    instr: u32,
+    mut offset: u32,
+) {
     let rn = ((instr >> 16) & 0xF) as usize;
     let rd = ((instr >> 12) & 0xF) as usize;
-
-    let mut offset = if is_reg {
-        let rm = cpu.state().r[(instr & 0xF) as usize];
-        let shift = (instr >> 7) & 0x1F;
-        let shift_type = (instr >> 5) & 0x3;
-        shift_imm_offset(rm, shift_type, shift, cpu.state().cpsr)
-    } else {
-        instr & 0xFFF
-    };
-    if !is_up {
+    if !IS_UP {
         offset = offset.wrapping_neg();
     }
 
     let base = cpu.state().r[rn];
-    let addr = if is_pre { base.wrapping_add(offset) } else { base };
+    let addr = if IS_PRE { base.wrapping_add(offset) } else { base };
 
-    if is_load {
-        if is_byte {
+    if IS_LOAD {
+        if IS_BYTE {
             let val = cpu.data_read8(bus, addr);
-            if !is_pre || is_wb {
+            if !IS_PRE || IS_WB {
                 cpu.state_mut().r[rn] = base.wrapping_add(offset);
             }
             cpu.add_cycles_cdi(bus);
@@ -68,7 +65,7 @@ pub fn a_wb_ldrstr<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
         } else {
             let raw = cpu.data_read32(bus, addr);
             let mut val = raw.rotate_right((addr & 3) << 3);
-            if !is_pre || is_wb {
+            if !IS_PRE || IS_WB {
                 cpu.state_mut().r[rn] = base.wrapping_add(offset);
             }
             cpu.add_cycles_cdi(bus);
@@ -81,10 +78,10 @@ pub fn a_wb_ldrstr<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
                 cpu.state_mut().r[rd] = val;
             }
         }
-    } else if is_byte {
+    } else if IS_BYTE {
         let val = cpu.state().r[rd] as u8;
         cpu.data_write8(bus, addr, val);
-        if !is_pre || is_wb {
+        if !IS_PRE || IS_WB {
             cpu.state_mut().r[rn] = base.wrapping_add(offset);
         }
         cpu.add_cycles_cd(bus);
@@ -94,26 +91,71 @@ pub fn a_wb_ldrstr<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
             storeval = storeval.wrapping_add(4);
         }
         cpu.data_write32(bus, addr, storeval);
-        if !is_pre || is_wb {
+        if !IS_PRE || IS_WB {
             cpu.state_mut().r[rn] = base.wrapping_add(offset);
         }
         cpu.add_cycles_cd(bus);
     }
 }
 
-/// ARM halfword / signed byte / doubleword load or store (`STRH`, `LDRH`, `LDRSB`, `LDRSH`, `LDRD`, `STRD`).
-pub fn a_hd_ldrstr<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
+/// Specialized ARM immediate single word/byte load or store (`LDR`, `STR`, `LDRB`, `STRB`).
+pub fn a_wb_ldrstr_imm<
+    C: ArmCore,
+    B: ArmBus,
+    const IS_LOAD: bool,
+    const IS_BYTE: bool,
+    const IS_PRE: bool,
+    const IS_UP: bool,
+    const IS_WB: bool,
+>(
+    cpu: &mut C,
+    bus: &mut B,
+) {
+    let instr = cpu.state().cur_instr;
+    let offset = instr & 0xFFF;
+    wb_ldrstr_body::<C, B, IS_LOAD, IS_BYTE, IS_PRE, IS_UP, IS_WB>(cpu, bus, instr, offset);
+}
+
+/// Specialized ARM register-offset single word/byte load or store (`LDR`, `STR`, `LDRB`, `STRB`).
+pub fn a_wb_ldrstr_reg<
+    C: ArmCore,
+    B: ArmBus,
+    const IS_LOAD: bool,
+    const IS_BYTE: bool,
+    const IS_PRE: bool,
+    const IS_UP: bool,
+    const IS_WB: bool,
+>(
+    cpu: &mut C,
+    bus: &mut B,
+) {
+    let instr = cpu.state().cur_instr;
+    let rm = cpu.state().r[(instr & 0xF) as usize];
+    let shift = (instr >> 7) & 0x1F;
+    let shift_type = (instr >> 5) & 0x3;
+    let offset = shift_imm_offset(rm, shift_type, shift, cpu.state().cpsr);
+    wb_ldrstr_body::<C, B, IS_LOAD, IS_BYTE, IS_PRE, IS_UP, IS_WB>(cpu, bus, instr, offset);
+}
+
+/// Specialized ARM halfword / signed byte / doubleword load or store.
+pub fn a_hd_ldrstr_op<
+    C: ArmCore,
+    B: ArmBus,
+    const IS_LOAD: bool,
+    const OP: u8,
+    const IS_IMM: bool,
+>(
+    cpu: &mut C,
+    bus: &mut B,
+) {
     let instr = cpu.state().cur_instr;
     let is_pre = (instr & (1 << 24)) != 0;
     let is_up = (instr & (1 << 23)) != 0;
-    let is_imm = (instr & (1 << 22)) != 0;
     let is_wb = (instr & (1 << 21)) != 0;
-    let is_load = (instr & (1 << 20)) != 0;
     let rn = ((instr >> 16) & 0xF) as usize;
     let rd = ((instr >> 12) & 0xF) as usize;
-    let op = (instr >> 5) & 0x3;
 
-    let mut offset = if is_imm {
+    let mut offset = if IS_IMM {
         (instr & 0xF) | ((instr >> 4) & 0xF0)
     } else {
         cpu.state().r[(instr & 0xF) as usize]
@@ -126,7 +168,7 @@ pub fn a_hd_ldrstr<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let addr = if is_pre { base.wrapping_add(offset) } else { base };
     let wb_addr = base.wrapping_add(offset);
 
-    match (is_load, op) {
+    match (IS_LOAD, OP) {
         (false, 1) => {
             // STRH
             let val = cpu.state().r[rd] as u16;
