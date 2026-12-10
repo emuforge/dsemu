@@ -36,6 +36,221 @@ pub trait Gpu3dRenderer {
     fn get_line(&mut self, gpu3d: &Gpu3d, line: usize) -> &[u32; 256];
 }
 
+const C5TO6: [u32; 32] = {
+    let mut t = [0u32; 32];
+    let mut i = 1usize;
+    while i < 32 {
+        t[i] = ((i as u32) << 1) | 1;
+        i += 1;
+    }
+    t
+};
+
+#[derive(Clone, Copy)]
+struct TexParams {
+    vram_base: u32,
+    texpal_base: u32,
+    width: i32,
+    height: i32,
+    width_mask: i32,
+    height_mask: i32,
+    width_shift: u32,
+    fmt: u8,
+    alpha0: u8,
+    repeat_s: bool,
+    flip_s: bool,
+    repeat_t: bool,
+    flip_t: bool,
+}
+
+impl TexParams {
+    #[inline(always)]
+    fn from_polygon(polygon: &Polygon, tex_enabled: bool) -> Self {
+        let texparam = polygon.tex_param;
+        let fmt = if tex_enabled { ((texparam >> 26) & 0x7) as u8 } else { 0 };
+        let width_shift = 3 + ((texparam >> 20) & 0x7);
+        let width = 1i32 << width_shift;
+        let height = 8i32 << ((texparam >> 23) & 0x7);
+        let texpal_base =
+            if fmt == 2 { polygon.tex_palette << 3 } else { polygon.tex_palette << 4 };
+        Self {
+            vram_base: (texparam & 0xFFFF) << 3,
+            texpal_base,
+            width,
+            height,
+            width_mask: width - 1,
+            height_mask: height - 1,
+            width_shift,
+            fmt,
+            alpha0: if (texparam & (1 << 29)) != 0 { 0 } else { 31 },
+            repeat_s: (texparam & (1 << 16)) != 0,
+            flip_s: (texparam & (1 << 18)) != 0,
+            repeat_t: (texparam & (1 << 17)) != 0,
+            flip_t: (texparam & (1 << 19)) != 0,
+        }
+    }
+
+    #[inline(always)]
+    fn wrap_s(&self, s_in: i16) -> i32 {
+        let s = i32::from(s_in >> 4);
+        if self.repeat_s {
+            if self.flip_s && (s & self.width) != 0 {
+                self.width_mask - (s & self.width_mask)
+            } else {
+                s & self.width_mask
+            }
+        } else {
+            s.clamp(0, self.width_mask)
+        }
+    }
+
+    #[inline(always)]
+    fn wrap_t(&self, t_in: i16) -> i32 {
+        let t = i32::from(t_in >> 4);
+        if self.repeat_t {
+            if self.flip_t && (t & self.height) != 0 {
+                self.height_mask - (t & self.height_mask)
+            } else {
+                t & self.height_mask
+            }
+        } else {
+            t.clamp(0, self.height_mask)
+        }
+    }
+
+    #[inline(always)]
+    fn sample_fmt<const FMT: u8>(&self, vram: &Vram, s_in: i16, t_in: i16) -> (u16, u8) {
+        let s = self.wrap_s(s_in);
+        let t = self.wrap_t(t_in);
+        let idx = (t << self.width_shift) + s;
+        match FMT {
+            1 => {
+                // A3I5
+                let pixel = read_tex_u8(vram, self.vram_base.wrapping_add(idx as u32));
+                let color =
+                    read_tex_pal_u16(vram, self.texpal_base + (u32::from(pixel & 0x1F) << 1));
+                let alpha = ((pixel >> 3) & 0x1C) + (pixel >> 6);
+                (color, alpha)
+            }
+            2 => {
+                // 4-color
+                let mut pixel = read_tex_u8(vram, self.vram_base.wrapping_add((idx >> 2) as u32));
+                pixel = (pixel >> ((s & 0x3) << 1)) & 0x3;
+                let color = read_tex_pal_u16(vram, self.texpal_base + (u32::from(pixel) << 1));
+                let alpha = if pixel == 0 { self.alpha0 } else { 31 };
+                (color, alpha)
+            }
+            3 => {
+                // 16-color
+                let mut pixel = read_tex_u8(vram, self.vram_base.wrapping_add((idx >> 1) as u32));
+                pixel = if (s & 1) != 0 { pixel >> 4 } else { pixel & 0xF };
+                let color = read_tex_pal_u16(vram, self.texpal_base + (u32::from(pixel) << 1));
+                let alpha = if pixel == 0 { self.alpha0 } else { 31 };
+                (color, alpha)
+            }
+            4 => {
+                // 256-color
+                let pixel = read_tex_u8(vram, self.vram_base.wrapping_add(idx as u32));
+                let color = read_tex_pal_u16(vram, self.texpal_base + (u32::from(pixel) << 1));
+                let alpha = if pixel == 0 { self.alpha0 } else { 31 };
+                (color, alpha)
+            }
+            5 => {
+                // 4x4 compressed
+                let vramaddr = self
+                    .vram_base
+                    .wrapping_add((((t & 0x3FC) << (self.width_shift - 2)) + (s & 0x3FC)) as u32)
+                    .wrapping_add((t & 0x3) as u32)
+                    & 0x7_FFFF;
+
+                let mut slot1addr = 0x2_0000 + ((vramaddr & 0x1_FFFC) >> 1);
+                if vramaddr >= 0x4_0000 {
+                    slot1addr += 0x1_0000;
+                }
+
+                let val = if (0x2_0000..0x4_0000).contains(&vramaddr) {
+                    0
+                } else {
+                    read_tex_u8(vram, vramaddr) >> (2 * (s & 0x3))
+                };
+
+                let palinfo = read_tex_u16(vram, slot1addr);
+                let paladdr = self.texpal_base + (u32::from(palinfo & 0x3FFF) << 2);
+
+                match val & 0x3 {
+                    0 => (read_tex_pal_u16(vram, paladdr), 31),
+                    1 => (read_tex_pal_u16(vram, paladdr + 2), 31),
+                    2 => {
+                        let mode = palinfo >> 14;
+                        let color = if mode == 1 {
+                            let c0 = u32::from(read_tex_pal_u16(vram, paladdr));
+                            let c1 = u32::from(read_tex_pal_u16(vram, paladdr + 2));
+                            let r = ((c0 & 0x001F) + (c1 & 0x001F)) >> 1;
+                            let g = (((c0 & 0x03E0) + (c1 & 0x03E0)) >> 1) & 0x03E0;
+                            let b = (((c0 & 0x7C00) + (c1 & 0x7C00)) >> 1) & 0x7C00;
+                            (r | g | b) as u16
+                        } else if mode == 3 {
+                            let c0 = u32::from(read_tex_pal_u16(vram, paladdr));
+                            let c1 = u32::from(read_tex_pal_u16(vram, paladdr + 2));
+                            let r = ((c0 & 0x001F) * 5 + (c1 & 0x001F) * 3) >> 3;
+                            let g = (((c0 & 0x03E0) * 5 + (c1 & 0x03E0) * 3) >> 3) & 0x03E0;
+                            let b = (((c0 & 0x7C00) * 5 + (c1 & 0x7C00) * 3) >> 3) & 0x7C00;
+                            (r | g | b) as u16
+                        } else {
+                            read_tex_pal_u16(vram, paladdr + 4)
+                        };
+                        (color, 31)
+                    }
+                    _ => {
+                        let mode = palinfo >> 14;
+                        if mode == 2 {
+                            (read_tex_pal_u16(vram, paladdr + 6), 31)
+                        } else if mode == 3 {
+                            let c0 = u32::from(read_tex_pal_u16(vram, paladdr));
+                            let c1 = u32::from(read_tex_pal_u16(vram, paladdr + 2));
+                            let r = ((c0 & 0x001F) * 3 + (c1 & 0x001F) * 5) >> 3;
+                            let g = (((c0 & 0x03E0) * 3 + (c1 & 0x03E0) * 5) >> 3) & 0x03E0;
+                            let b = (((c0 & 0x7C00) * 3 + (c1 & 0x7C00) * 5) >> 3) & 0x7C00;
+                            ((r | g | b) as u16, 31)
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                }
+            }
+            6 => {
+                // A5I3
+                let pixel = read_tex_u8(vram, self.vram_base.wrapping_add(idx as u32));
+                let color =
+                    read_tex_pal_u16(vram, self.texpal_base + (u32::from(pixel & 0x7) << 1));
+                let alpha = pixel >> 3;
+                (color, alpha)
+            }
+            7 => {
+                // Direct color
+                let color = read_tex_u16(vram, self.vram_base.wrapping_add((idx << 1) as u32));
+                let alpha = if (color & 0x8000) != 0 { 31 } else { 0 };
+                (color, alpha)
+            }
+            _ => (0, 0),
+        }
+    }
+
+    #[inline(always)]
+    fn sample(&self, vram: &Vram, s_in: i16, t_in: i16) -> (u16, u8) {
+        match self.fmt {
+            1 => self.sample_fmt::<1>(vram, s_in, t_in),
+            2 => self.sample_fmt::<2>(vram, s_in, t_in),
+            3 => self.sample_fmt::<3>(vram, s_in, t_in),
+            4 => self.sample_fmt::<4>(vram, s_in, t_in),
+            5 => self.sample_fmt::<5>(vram, s_in, t_in),
+            6 => self.sample_fmt::<6>(vram, s_in, t_in),
+            7 => self.sample_fmt::<7>(vram, s_in, t_in),
+            _ => (0, 0),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Interpolator<const DIR: usize> {
     x0: i32,
@@ -77,6 +292,7 @@ impl<const DIR: usize> Interpolator<DIR> {
         }
     }
 
+    #[inline(always)]
     fn set_x(&mut self, x: i32) {
         let rx = x.wrapping_sub(self.x0);
         self.x = rx;
@@ -89,7 +305,34 @@ impl<const DIR: usize> Interpolator<DIR> {
         }
     }
 
-    #[inline]
+    /// Updates `x` without computing `yfactor` unless W-buffering needs it for depth.
+    #[inline(always)]
+    fn set_x_for_depth(&mut self, x: i32) {
+        let rx = x.wrapping_sub(self.x0);
+        self.x = rx;
+        if self.wbuffer && self.xdiff != 0 {
+            let num = ((rx.wrapping_mul(self.w0n)) as u32).wrapping_shl(self.shift);
+            let den = (rx.wrapping_mul(self.w0d))
+                .wrapping_add(self.xdiff.wrapping_sub(rx).wrapping_mul(self.w1d))
+                as u32;
+            self.yfactor = num.checked_div(den).unwrap_or(0);
+        }
+    }
+
+    /// Computes `yfactor` after depth test passes (for Z-buffered non-linear spans).
+    #[inline(always)]
+    fn compute_yfactor_deferred(&mut self) {
+        if !self.wbuffer && !self.linear && self.xdiff != 0 {
+            let rx = self.x;
+            let num = ((rx.wrapping_mul(self.w0n)) as u32).wrapping_shl(self.shift);
+            let den = (rx.wrapping_mul(self.w0d))
+                .wrapping_add(self.xdiff.wrapping_sub(rx).wrapping_mul(self.w1d))
+                as u32;
+            self.yfactor = num.checked_div(den).unwrap_or(0);
+        }
+    }
+
+    #[inline(always)]
     fn interpolate(&self, y0: i32, y1: i32) -> i32 {
         if self.xdiff == 0 || y0 == y1 {
             return y0;
@@ -110,6 +353,32 @@ impl<const DIR: usize> Interpolator<DIR> {
                 (i64::from(y0 - y1) * i64::from(self.xdiff - self.x) / i64::from(self.xdiff))
                     as i32,
             )
+        }
+    }
+
+    /// Precomputes Z-buffer span constants `(z_base, z_step, z_asc)` for `DIR == 0`.
+    #[inline(always)]
+    fn z_span_params(&self, z0: i32, z1: i32) -> (i32, i64, bool) {
+        if self.xdiff == 0 || z0 == z1 {
+            (z0, 0, true)
+        } else if z0 < z1 {
+            let disp = (z1 - z0) >> 9;
+            (z0, i64::from(disp) * i64::from(self.xrecip_z), true)
+        } else {
+            let disp = (z0 - z1) >> 9;
+            (z1, i64::from(disp) * i64::from(self.xrecip_z), false)
+        }
+    }
+
+    #[inline(always)]
+    fn interpolate_z_fast(&self, z0: i32, z1: i32, z_base: i32, z_step: i64, z_asc: bool) -> i32 {
+        if self.wbuffer {
+            self.interpolate_z(z0, z1)
+        } else if z_step == 0 {
+            z_base
+        } else {
+            let factor = if z_asc { self.x } else { self.xdiff - self.x };
+            z_base.wrapping_add(((z_step * i64::from(factor)) >> 13) as i32)
         }
     }
 
@@ -381,10 +650,44 @@ fn read_tex_pal_u16(vram: &Vram, addr: u32) -> u16 {
     u16::from_le_bytes([vram.flat_tex_pal[off], vram.flat_tex_pal[off + 1]])
 }
 
+#[derive(Clone, Copy)]
+struct FastSpan {
+    y_off: usize,
+    zl: i32,
+    zr: i32,
+    z_base: i32,
+    z_step: i64,
+    z_asc: bool,
+    rl: i32,
+    rr: i32,
+    gl: i32,
+    gr: i32,
+    bl: i32,
+    br: i32,
+    sl: i32,
+    sr: i32,
+    tl: i32,
+    tr: i32,
+    polyattr: u32,
+    polyalpha: u32,
+    update_trans_depth: bool,
+    alpha_ref: u32,
+    depth_mode: DepthTestMode,
+    tex: TexParams,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PolyYBounds {
+    y_top: i16,
+    y_bottom: i16,
+    is_shadow_mask: bool,
+}
+
 /// Hardware-accurate single-threaded software 3D rasterizer (256x192, 6-bit RGB + 5-bit alpha).
 #[derive(Clone)]
 pub struct SoftRenderer3d {
     polygon_list: Box<[RendererPolygon; 2048]>,
+    poly_bounds: Box<[PolyYBounds; 2048]>,
     color_buffer: Box<[u32; BUFFER_SIZE * 2]>,
     depth_buffer: Box<[u32; BUFFER_SIZE * 2]>,
     attr_buffer: Box<[u32; BUFFER_SIZE * 2]>,
@@ -407,6 +710,7 @@ impl SoftRenderer3d {
     pub fn new() -> Self {
         Self {
             polygon_list: Box::new([RendererPolygon::default(); 2048]),
+            poly_bounds: Box::new([PolyYBounds::default(); 2048]),
             color_buffer: Box::new([0u32; BUFFER_SIZE * 2]),
             depth_buffer: Box::new([0u32; BUFFER_SIZE * 2]),
             attr_buffer: Box::new([0u32; BUFFER_SIZE * 2]),
@@ -418,213 +722,38 @@ impl SoftRenderer3d {
         }
     }
 
-    fn texture_lookup(
-        vram: &Vram,
-        texparam: u32,
-        mut texpal: u32,
-        s_in: i16,
-        t_in: i16,
-    ) -> (u16, u8) {
-        let mut vramaddr = (texparam & 0xFFFF) << 3;
-        let width = 8i32 << ((texparam >> 20) & 0x7);
-        let height = 8i32 << ((texparam >> 23) & 0x7);
-
-        let mut s = i32::from(s_in >> 4);
-        let mut t = i32::from(t_in >> 4);
-
-        if (texparam & (1 << 16)) != 0 {
-            if (texparam & (1 << 18)) != 0 {
-                if (s & width) != 0 {
-                    s = (width - 1) - (s & (width - 1));
-                } else {
-                    s &= width - 1;
-                }
-            } else {
-                s &= width - 1;
-            }
-        } else if s < 0 {
-            s = 0;
-        } else if s >= width {
-            s = width - 1;
-        }
-
-        if (texparam & (1 << 17)) != 0 {
-            if (texparam & (1 << 19)) != 0 {
-                if (t & height) != 0 {
-                    t = (height - 1) - (t & (height - 1));
-                } else {
-                    t &= height - 1;
-                }
-            } else {
-                t &= height - 1;
-            }
-        } else if t < 0 {
-            t = 0;
-        } else if t >= height {
-            t = height - 1;
-        }
-
-        let alpha0: u8 = if (texparam & (1 << 29)) != 0 { 0 } else { 31 };
-
-        match (texparam >> 26) & 0x7 {
-            1 => {
-                // A3I5
-                vramaddr = vramaddr.wrapping_add(((t * width) + s) as u32);
-                let pixel = read_tex_u8(vram, vramaddr);
-                texpal <<= 4;
-                let color = read_tex_pal_u16(vram, texpal + (u32::from(pixel & 0x1F) << 1));
-                let alpha = ((pixel >> 3) & 0x1C) + (pixel >> 6);
-                (color, alpha)
-            }
-            2 => {
-                // 4-color
-                vramaddr = vramaddr.wrapping_add((((t * width) + s) >> 2) as u32);
-                let mut pixel = read_tex_u8(vram, vramaddr);
-                pixel >>= (s & 0x3) << 1;
-                pixel &= 0x3;
-                texpal <<= 3;
-                let color = read_tex_pal_u16(vram, texpal + (u32::from(pixel) << 1));
-                let alpha = if pixel == 0 { alpha0 } else { 31 };
-                (color, alpha)
-            }
-            3 => {
-                // 16-color
-                vramaddr = vramaddr.wrapping_add((((t * width) + s) >> 1) as u32);
-                let mut pixel = read_tex_u8(vram, vramaddr);
-                if (s & 1) != 0 {
-                    pixel >>= 4;
-                } else {
-                    pixel &= 0xF;
-                }
-                texpal <<= 4;
-                let color = read_tex_pal_u16(vram, texpal + (u32::from(pixel) << 1));
-                let alpha = if pixel == 0 { alpha0 } else { 31 };
-                (color, alpha)
-            }
-            4 => {
-                // 256-color
-                vramaddr = vramaddr.wrapping_add(((t * width) + s) as u32);
-                let pixel = read_tex_u8(vram, vramaddr);
-                texpal <<= 4;
-                let color = read_tex_pal_u16(vram, texpal + (u32::from(pixel) << 1));
-                let alpha = if pixel == 0 { alpha0 } else { 31 };
-                (color, alpha)
-            }
-            5 => {
-                // 4x4 compressed
-                vramaddr = vramaddr
-                    .wrapping_add((((t & 0x3FC) * (width >> 2)) + (s & 0x3FC)) as u32)
-                    .wrapping_add((t & 0x3) as u32);
-                vramaddr &= 0x7_FFFF;
-
-                let mut slot1addr = 0x2_0000 + ((vramaddr & 0x1_FFFC) >> 1);
-                if vramaddr >= 0x4_0000 {
-                    slot1addr += 0x1_0000;
-                }
-
-                let val = if (0x2_0000..0x4_0000).contains(&vramaddr) {
-                    0
-                } else {
-                    read_tex_u8(vram, vramaddr) >> (2 * (s & 0x3))
-                };
-
-                let palinfo = read_tex_u16(vram, slot1addr);
-                let paloffset = u32::from(palinfo & 0x3FFF) << 2;
-                texpal <<= 4;
-
-                match val & 0x3 {
-                    0 => (read_tex_pal_u16(vram, texpal + paloffset), 31),
-                    1 => (read_tex_pal_u16(vram, texpal + paloffset + 2), 31),
-                    2 => {
-                        let color = if (palinfo >> 14) == 1 {
-                            let c0 = u32::from(read_tex_pal_u16(vram, texpal + paloffset));
-                            let c1 = u32::from(read_tex_pal_u16(vram, texpal + paloffset + 2));
-                            let r = ((c0 & 0x001F) + (c1 & 0x001F)) >> 1;
-                            let g = (((c0 & 0x03E0) + (c1 & 0x03E0)) >> 1) & 0x03E0;
-                            let b = (((c0 & 0x7C00) + (c1 & 0x7C00)) >> 1) & 0x7C00;
-                            (r | g | b) as u16
-                        } else if (palinfo >> 14) == 3 {
-                            let c0 = u32::from(read_tex_pal_u16(vram, texpal + paloffset));
-                            let c1 = u32::from(read_tex_pal_u16(vram, texpal + paloffset + 2));
-                            let r = ((c0 & 0x001F) * 5 + (c1 & 0x001F) * 3) >> 3;
-                            let g = (((c0 & 0x03E0) * 5 + (c1 & 0x03E0) * 3) >> 3) & 0x03E0;
-                            let b = (((c0 & 0x7C00) * 5 + (c1 & 0x7C00) * 3) >> 3) & 0x7C00;
-                            (r | g | b) as u16
-                        } else {
-                            read_tex_pal_u16(vram, texpal + paloffset + 4)
-                        };
-                        (color, 31)
-                    }
-                    _ => {
-                        if (palinfo >> 14) == 2 {
-                            (read_tex_pal_u16(vram, texpal + paloffset + 6), 31)
-                        } else if (palinfo >> 14) == 3 {
-                            let c0 = u32::from(read_tex_pal_u16(vram, texpal + paloffset));
-                            let c1 = u32::from(read_tex_pal_u16(vram, texpal + paloffset + 2));
-                            let r = ((c0 & 0x001F) * 3 + (c1 & 0x001F) * 5) >> 3;
-                            let g = (((c0 & 0x03E0) * 3 + (c1 & 0x03E0) * 5) >> 3) & 0x03E0;
-                            let b = (((c0 & 0x7C00) * 3 + (c1 & 0x7C00) * 5) >> 3) & 0x7C00;
-                            ((r | g | b) as u16, 31)
-                        } else {
-                            (0, 0)
-                        }
-                    }
-                }
-            }
-            6 => {
-                // A5I3
-                vramaddr = vramaddr.wrapping_add(((t * width) + s) as u32);
-                let pixel = read_tex_u8(vram, vramaddr);
-                texpal <<= 4;
-                let color = read_tex_pal_u16(vram, texpal + (u32::from(pixel & 0x7) << 1));
-                let alpha = pixel >> 3;
-                (color, alpha)
-            }
-            7 => {
-                // Direct color
-                vramaddr = vramaddr.wrapping_add((((t * width) + s) << 1) as u32);
-                let color = read_tex_u16(vram, vramaddr);
-                let alpha = if (color & 0x8000) != 0 { 31 } else { 0 };
-                (color, alpha)
-            }
-            _ => (0, 0),
-        }
-    }
-
-    #[inline]
-    fn alpha_blend(gpu3d: &Gpu3d, srccolor: u32, dstcolor: u32, mut alpha: u32) -> u32 {
+    #[inline(always)]
+    fn alpha_blend(gpu3d: &Gpu3d, srccolor: u32, dstcolor: u32, alpha: u32) -> u32 {
         let mut dstalpha = dstcolor >> 24;
         if dstalpha == 0 {
             return srccolor;
         }
 
-        let mut src_r = srccolor & 0x3F;
-        let mut src_g = (srccolor >> 8) & 0x3F;
-        let mut src_b = (srccolor >> 16) & 0x3F;
-
-        if (gpu3d.render_disp_cnt & (1 << 3)) != 0 {
-            let dst_r = dstcolor & 0x3F;
-            let dst_g = (dstcolor >> 8) & 0x3F;
-            let dst_b = (dstcolor >> 16) & 0x3F;
-
-            alpha += 1;
-            src_r = ((src_r * alpha) + (dst_r * (32 - alpha))) >> 5;
-            src_g = ((src_g * alpha) + (dst_g * (32 - alpha))) >> 5;
-            src_b = ((src_b * alpha) + (dst_b * (32 - alpha))) >> 5;
-            alpha -= 1;
-        }
+        let out_rgb = if (gpu3d.render_disp_cnt & (1 << 3)) != 0 {
+            let a1 = alpha + 1;
+            let inv = 32 - a1;
+            let rb = ((((srccolor & 0x003F_003F) * a1) + ((dstcolor & 0x003F_003F) * inv)) >> 5)
+                & 0x003F_003F;
+            let g = ((((srccolor & 0x0000_3F00) * a1) + ((dstcolor & 0x0000_3F00) * inv)) >> 5)
+                & 0x0000_3F00;
+            rb | g
+        } else {
+            srccolor & 0x003F_3F3F
+        };
 
         if alpha > dstalpha {
             dstalpha = alpha;
         }
-        src_r | (src_g << 8) | (src_b << 16) | (dstalpha << 24)
+        out_rgb | (dstalpha << 24)
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn render_pixel(
         gpu3d: &Gpu3d,
         vram: &Vram,
         polygon: &Polygon,
+        tex: &TexParams,
         mut vr: u8,
         mut vg: u8,
         mut vb: u8,
@@ -641,38 +770,18 @@ impl SoftRenderer3d {
                 vb = vr;
             } else {
                 let toon = gpu3d.render_toon_table[usize::from(vr >> 1)];
-                vr = ((toon << 1) & 0x3E) as u8;
-                if vr != 0 {
-                    vr += 1;
-                }
-                vg = ((toon >> 4) & 0x3E) as u8;
-                if vg != 0 {
-                    vg += 1;
-                }
-                vb = ((toon >> 9) & 0x3E) as u8;
-                if vb != 0 {
-                    vb += 1;
-                }
+                vr = C5TO6[(toon & 0x1F) as usize] as u8;
+                vg = C5TO6[((toon >> 5) & 0x1F) as usize] as u8;
+                vb = C5TO6[((toon >> 10) & 0x1F) as usize] as u8;
             }
         }
 
         let (mut r, mut g, mut b, mut a): (u32, u32, u32, u32);
-        if (gpu3d.render_disp_cnt & (1 << 0)) != 0 && ((polygon.tex_param >> 26) & 0x7) != 0 {
-            let (tcolor, talpha) =
-                Self::texture_lookup(vram, polygon.tex_param, polygon.tex_palette, s, t);
-
-            let mut tr = u32::from((tcolor << 1) & 0x3E);
-            if tr != 0 {
-                tr += 1;
-            }
-            let mut tg = u32::from((tcolor >> 4) & 0x3E);
-            if tg != 0 {
-                tg += 1;
-            }
-            let mut tb = u32::from((tcolor >> 9) & 0x3E);
-            if tb != 0 {
-                tb += 1;
-            }
+        if tex.fmt != 0 {
+            let (tcolor, talpha) = tex.sample(vram, s, t);
+            let tr = C5TO6[(tcolor & 0x1F) as usize];
+            let tg = C5TO6[((tcolor >> 5) & 0x1F) as usize];
+            let tb = C5TO6[((tcolor >> 10) & 0x1F) as usize];
 
             if (blendmode & 0x1) != 0 {
                 // decal
@@ -707,18 +816,9 @@ impl SoftRenderer3d {
 
         if blendmode == 2 && (gpu3d.render_disp_cnt & (1 << 1)) != 0 {
             let toon = gpu3d.render_toon_table[usize::from(vr >> 1)];
-            let mut tr = u32::from((toon << 1) & 0x3E);
-            if tr != 0 {
-                tr += 1;
-            }
-            let mut tg = u32::from((toon >> 4) & 0x3E);
-            if tg != 0 {
-                tg += 1;
-            }
-            let mut tb = u32::from((toon >> 9) & 0x3E);
-            if tb != 0 {
-                tb += 1;
-            }
+            let tr = C5TO6[(toon & 0x1F) as usize];
+            let tg = C5TO6[((toon >> 5) & 0x1F) as usize];
+            let tb = C5TO6[((toon >> 10) & 0x1F) as usize];
             r = (r + tr).min(63);
             g = (g + tg).min(63);
             b = (b + tb).min(63);
@@ -730,6 +830,7 @@ impl SoftRenderer3d {
         r | (g << 8) | (b << 16) | (a << 24)
     }
 
+    #[inline(always)]
     fn plot_translucent_pixel(
         &mut self,
         gpu3d: &Gpu3d,
@@ -1294,6 +1395,55 @@ impl SoftRenderer3d {
         let y_off = FIRST_PIXEL_OFFSET + (y as usize) * SCANLINE_WIDTH;
         let stencil_base = 256 * ((y as usize) & 0x1);
         let aa_enabled = (gpu3d.render_disp_cnt & (1 << 4)) != 0;
+        let blendmode = (polygon.attr >> 4) & 0x3;
+        let tex = TexParams::from_polygon(polygon, (gpu3d.render_disp_cnt & 1) != 0);
+        let (z_base, z_step, z_asc) = interp_x.z_span_params(zl, zr);
+        let can_fast_modulate = !polygon.is_shadow && !wireframe && blendmode == 0;
+
+        if can_fast_modulate && !aa_enabled {
+            let x1 = (xstart + l_edgelen).min(xend + 1).min(256);
+            let x2 = (xend - r_edgelen + 1).min(xend + 1).min(256);
+            let x3 = (xend + 1).min(256);
+            let span = FastSpan {
+                y_off,
+                zl,
+                zr,
+                z_base,
+                z_step,
+                z_asc,
+                rl,
+                rr,
+                gl,
+                gr,
+                bl,
+                br,
+                sl,
+                sr,
+                tl,
+                tr,
+                polyattr,
+                polyalpha,
+                update_trans_depth: (polygon.attr & (1 << 11)) != 0,
+                alpha_ref: u32::from(gpu3d.render_alpha_ref),
+                depth_mode,
+                tex,
+            };
+
+            if l_filledge {
+                self.dispatch_fast_span(gpu3d, vram, &mut interp_x, &span, x, x1, yedge | 0x1);
+            }
+            x = x.max(x1);
+            self.dispatch_fast_span(gpu3d, vram, &mut interp_x, &span, x, x2, yedge);
+            x = x.max(x2);
+            if r_filledge {
+                self.dispatch_fast_span(gpu3d, vram, &mut interp_x, &span, x, x3, yedge | 0x2);
+            }
+
+            rp.xl = rp.slope_l.step();
+            rp.xr = rp.slope_r.step();
+            self.polygon_list[rp_idx] = rp;
+            return;
+        }
 
         // Part 1: left edge
         let edge = yedge | 0x1;
@@ -1325,8 +1475,8 @@ impl SoftRenderer3d {
                     }
                 }
 
-                interp_x.set_x(x);
-                let z = interp_x.interpolate_z(zl, zr);
+                interp_x.set_x_for_depth(x);
+                let z = interp_x.interpolate_z_fast(zl, zr, z_base, z_step, z_asc);
                 if !depth_test(depth_mode, self.depth_buffer[pixeladdr] as i32, z, dstattr) {
                     if (dstattr & 0xF) == 0 || pixeladdr >= BUFFER_SIZE {
                         x += 1;
@@ -1340,13 +1490,17 @@ impl SoftRenderer3d {
                     }
                 }
 
+                interp_x.compute_yfactor_deferred();
                 let vr = (interp_x.interpolate(rl, rr) >> 3) as u8;
                 let vg = (interp_x.interpolate(gl, gr) >> 3) as u8;
                 let vb = (interp_x.interpolate(bl, br) >> 3) as u8;
-                let s = interp_x.interpolate(sl, sr) as i16;
-                let t = interp_x.interpolate(tl, tr) as i16;
+                let (s, t) = if tex.fmt != 0 {
+                    (interp_x.interpolate(sl, sr) as i16, interp_x.interpolate(tl, tr) as i16)
+                } else {
+                    (0, 0)
+                };
 
-                let color = Self::render_pixel(gpu3d, vram, polygon, vr, vg, vb, s, t);
+                let color = Self::render_pixel(gpu3d, vram, polygon, &tex, vr, vg, vb, s, t);
                 let alpha = (color >> 24) as u8;
                 if alpha <= gpu3d.render_alpha_ref {
                     x += 1;
@@ -1400,10 +1554,37 @@ impl SoftRenderer3d {
             }
         }
 
-        // Part 2: polygon inside
+        // Part 2: polygon inside (AA has no effect when yedge == 0!)
         let edge = yedge;
         let xlimit = (xend - r_edgelen + 1).min(xend + 1).min(256);
         if wireframe && edge == 0 {
+            x = x.max(xlimit);
+        } else if can_fast_modulate && (!aa_enabled || edge == 0) {
+            let span = FastSpan {
+                y_off,
+                zl,
+                zr,
+                z_base,
+                z_step,
+                z_asc,
+                rl,
+                rr,
+                gl,
+                gr,
+                bl,
+                br,
+                sl,
+                sr,
+                tl,
+                tr,
+                polyattr,
+                polyalpha,
+                update_trans_depth: (polygon.attr & (1 << 11)) != 0,
+                alpha_ref: u32::from(gpu3d.render_alpha_ref),
+                depth_mode,
+                tex,
+            };
+            self.dispatch_fast_span(gpu3d, vram, &mut interp_x, &span, x, xlimit, edge);
             x = x.max(xlimit);
         } else {
             while x < xlimit {
@@ -1423,8 +1604,8 @@ impl SoftRenderer3d {
                     }
                 }
 
-                interp_x.set_x(x);
-                let z = interp_x.interpolate_z(zl, zr);
+                interp_x.set_x_for_depth(x);
+                let z = interp_x.interpolate_z_fast(zl, zr, z_base, z_step, z_asc);
                 if !depth_test(depth_mode, self.depth_buffer[pixeladdr] as i32, z, dstattr) {
                     if (dstattr & 0xF) == 0 || pixeladdr >= BUFFER_SIZE {
                         x += 1;
@@ -1438,13 +1619,17 @@ impl SoftRenderer3d {
                     }
                 }
 
+                interp_x.compute_yfactor_deferred();
                 let vr = (interp_x.interpolate(rl, rr) >> 3) as u8;
                 let vg = (interp_x.interpolate(gl, gr) >> 3) as u8;
                 let vb = (interp_x.interpolate(bl, br) >> 3) as u8;
-                let s = interp_x.interpolate(sl, sr) as i16;
-                let t = interp_x.interpolate(tl, tr) as i16;
+                let (s, t) = if tex.fmt != 0 {
+                    (interp_x.interpolate(sl, sr) as i16, interp_x.interpolate(tl, tr) as i16)
+                } else {
+                    (0, 0)
+                };
 
-                let color = Self::render_pixel(gpu3d, vram, polygon, vr, vg, vb, s, t);
+                let color = Self::render_pixel(gpu3d, vram, polygon, &tex, vr, vg, vb, s, t);
                 let alpha = (color >> 24) as u8;
                 if alpha <= gpu3d.render_alpha_ref {
                     x += 1;
@@ -1519,8 +1704,8 @@ impl SoftRenderer3d {
                     }
                 }
 
-                interp_x.set_x(x);
-                let z = interp_x.interpolate_z(zl, zr);
+                interp_x.set_x_for_depth(x);
+                let z = interp_x.interpolate_z_fast(zl, zr, z_base, z_step, z_asc);
                 if !depth_test(depth_mode, self.depth_buffer[pixeladdr] as i32, z, dstattr) {
                     if (dstattr & 0xF) == 0 || pixeladdr >= BUFFER_SIZE {
                         x += 1;
@@ -1534,13 +1719,17 @@ impl SoftRenderer3d {
                     }
                 }
 
+                interp_x.compute_yfactor_deferred();
                 let vr = (interp_x.interpolate(rl, rr) >> 3) as u8;
                 let vg = (interp_x.interpolate(gl, gr) >> 3) as u8;
                 let vb = (interp_x.interpolate(bl, br) >> 3) as u8;
-                let s = interp_x.interpolate(sl, sr) as i16;
-                let t = interp_x.interpolate(tl, tr) as i16;
+                let (s, t) = if tex.fmt != 0 {
+                    (interp_x.interpolate(sl, sr) as i16, interp_x.interpolate(tl, tr) as i16)
+                } else {
+                    (0, 0)
+                };
 
-                let color = Self::render_pixel(gpu3d, vram, polygon, vr, vg, vb, s, t);
+                let color = Self::render_pixel(gpu3d, vram, polygon, &tex, vr, vg, vb, s, t);
                 let alpha = (color >> 24) as u8;
                 if alpha <= gpu3d.render_alpha_ref {
                     x += 1;
@@ -1599,15 +1788,151 @@ impl SoftRenderer3d {
         self.polygon_list[rp_idx] = rp;
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn dispatch_fast_span(
+        &mut self,
+        gpu3d: &Gpu3d,
+        vram: &Vram,
+        interp_x: &mut Interpolator<0>,
+        span: &FastSpan,
+        x_start: i32,
+        x_end: i32,
+        edge: u32,
+    ) {
+        if x_start >= x_end {
+            return;
+        }
+        match span.tex.fmt {
+            0 => self.raster_span_fast::<0>(gpu3d, vram, interp_x, span, x_start, x_end, edge),
+            1 => self.raster_span_fast::<1>(gpu3d, vram, interp_x, span, x_start, x_end, edge),
+            2 => self.raster_span_fast::<2>(gpu3d, vram, interp_x, span, x_start, x_end, edge),
+            3 => self.raster_span_fast::<3>(gpu3d, vram, interp_x, span, x_start, x_end, edge),
+            4 => self.raster_span_fast::<4>(gpu3d, vram, interp_x, span, x_start, x_end, edge),
+            5 => self.raster_span_fast::<5>(gpu3d, vram, interp_x, span, x_start, x_end, edge),
+            6 => self.raster_span_fast::<6>(gpu3d, vram, interp_x, span, x_start, x_end, edge),
+            _ => self.raster_span_fast::<7>(gpu3d, vram, interp_x, span, x_start, x_end, edge),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn raster_span_fast<const TEX_FMT: u8>(
+        &mut self,
+        gpu3d: &Gpu3d,
+        vram: &Vram,
+        interp_x: &mut Interpolator<0>,
+        span: &FastSpan,
+        x_start: i32,
+        x_end: i32,
+        edge: u32,
+    ) {
+        if TEX_FMT == 0 && span.polyalpha <= span.alpha_ref {
+            return;
+        }
+        let flat_color = span.rl == span.rr && span.gl == span.gr && span.bl == span.br;
+        let flat_vr = u32::from((span.rl >> 3) as u8);
+        let flat_vg = u32::from((span.gl >> 3) as u8);
+        let flat_vb = u32::from((span.bl >> 3) as u8);
+        let attr_opaque = span.polyattr | edge;
+        let mut x = x_start;
+
+        while x < x_end {
+            let mut pixeladdr = span.y_off + x as usize;
+            let mut dstattr = self.attr_buffer[pixeladdr];
+
+            interp_x.set_x_for_depth(x);
+            let z =
+                interp_x.interpolate_z_fast(span.zl, span.zr, span.z_base, span.z_step, span.z_asc);
+            if !depth_test(span.depth_mode, self.depth_buffer[pixeladdr] as i32, z, dstattr) {
+                if (dstattr & 0xF) == 0 || pixeladdr >= BUFFER_SIZE {
+                    x += 1;
+                    continue;
+                }
+                pixeladdr += BUFFER_SIZE;
+                dstattr = self.attr_buffer[pixeladdr];
+                if !depth_test(span.depth_mode, self.depth_buffer[pixeladdr] as i32, z, dstattr) {
+                    x += 1;
+                    continue;
+                }
+            }
+
+            if !flat_color || TEX_FMT != 0 {
+                interp_x.compute_yfactor_deferred();
+            }
+
+            let (r, g, b, a) = if TEX_FMT == 0 {
+                let (vr, vg, vb) = if flat_color {
+                    (flat_vr, flat_vg, flat_vb)
+                } else {
+                    (
+                        u32::from((interp_x.interpolate(span.rl, span.rr) >> 3) as u8),
+                        u32::from((interp_x.interpolate(span.gl, span.gr) >> 3) as u8),
+                        u32::from((interp_x.interpolate(span.bl, span.br) >> 3) as u8),
+                    )
+                };
+                (vr, vg, vb, span.polyalpha)
+            } else {
+                let s = interp_x.interpolate(span.sl, span.sr) as i16;
+                let t = interp_x.interpolate(span.tl, span.tr) as i16;
+                let (tcolor, talpha) = span.tex.sample_fmt::<TEX_FMT>(vram, s, t);
+                let a = if span.polyalpha == 31 {
+                    u32::from(talpha)
+                } else {
+                    ((u32::from(talpha) + 1) * (span.polyalpha + 1) - 1) >> 5
+                };
+                if a <= span.alpha_ref {
+                    x += 1;
+                    continue;
+                }
+                let (vr, vg, vb) = if flat_color {
+                    (flat_vr, flat_vg, flat_vb)
+                } else {
+                    (
+                        u32::from((interp_x.interpolate(span.rl, span.rr) >> 3) as u8),
+                        u32::from((interp_x.interpolate(span.gl, span.gr) >> 3) as u8),
+                        u32::from((interp_x.interpolate(span.bl, span.br) >> 3) as u8),
+                    )
+                };
+                let tr = C5TO6[(tcolor & 0x1F) as usize];
+                let tg = C5TO6[((tcolor >> 5) & 0x1F) as usize];
+                let tb = C5TO6[((tcolor >> 10) & 0x1F) as usize];
+                (
+                    ((tr + 1) * (vr + 1) - 1) >> 6,
+                    ((tg + 1) * (vg + 1) - 1) >> 6,
+                    ((tb + 1) * (vb + 1) - 1) >> 6,
+                    a,
+                )
+            };
+
+            let color = r | (g << 8) | (b << 16) | (a << 24);
+            if a == 31 {
+                self.depth_buffer[pixeladdr] = z as u32;
+                self.color_buffer[pixeladdr] = color;
+                self.attr_buffer[pixeladdr] = attr_opaque;
+            } else {
+                let zw = if span.update_trans_depth { Some(z as u32) } else { None };
+                self.plot_translucent_pixel(gpu3d, pixeladdr, color, zw, span.polyattr, false);
+                if (dstattr & 0xF) != 0 && pixeladdr < BUFFER_SIZE {
+                    self.plot_translucent_pixel(
+                        gpu3d,
+                        pixeladdr + BUFFER_SIZE,
+                        color,
+                        zw,
+                        span.polyattr,
+                        false,
+                    );
+                }
+            }
+            x += 1;
+        }
+    }
+
     fn render_scanline(&mut self, gpu3d: &Gpu3d, vram: &Vram, y: i32, npolys: usize) {
+        let y16 = y as i16;
         for i in 0..npolys {
-            let poly_idx = self.polygon_list[i].poly_idx;
-            let polygon = &gpu3d.polygon_ram[poly_idx];
-            if y >= polygon.y_top
-                && (y < polygon.y_bottom
-                    || (y == polygon.y_top && polygon.y_bottom == polygon.y_top))
-            {
-                if polygon.is_shadow_mask {
+            let b = self.poly_bounds[i];
+            if y16 >= b.y_top && (y16 < b.y_bottom || (y16 == b.y_top && b.y_bottom == b.y_top)) {
+                if b.is_shadow_mask {
                     self.render_shadow_mask_scanline(gpu3d, i, y);
                 } else {
                     self.render_polygon_scanline(gpu3d, vram, i, y);
@@ -1870,10 +2195,16 @@ impl SoftRenderer3d {
         let mut j = 0usize;
         for i in 0..gpu3d.render_num_polygons {
             let poly_idx = gpu3d.render_polygon_ram[i] as usize;
-            if gpu3d.polygon_ram[poly_idx].degenerate {
+            let poly = &gpu3d.polygon_ram[poly_idx];
+            if poly.degenerate {
                 continue;
             }
             Self::setup_polygon(gpu3d, &mut self.polygon_list[j], poly_idx);
+            self.poly_bounds[j] = PolyYBounds {
+                y_top: poly.y_top as i16,
+                y_bottom: poly.y_bottom as i16,
+                is_shadow_mask: poly.is_shadow_mask,
+            };
             j += 1;
         }
 
@@ -1924,8 +2255,7 @@ impl Gpu3dRenderer for SoftRenderer3d {
         let start = line * SCANLINE_WIDTH + FIRST_PIXEL_OFFSET;
         let xpos = usize::from(gpu3d.render_x_pos);
         if xpos == 0 {
-            self.scrolled_line.copy_from_slice(&self.color_buffer[start..start + 256]);
-            return &self.scrolled_line;
+            return self.color_buffer[start..start + 256].try_into().unwrap();
         }
 
         if (xpos & 0x100) != 0 {

@@ -841,6 +841,63 @@ impl Gpu2d {
             return;
         }
 
+        if effect == 1 {
+            let eva_reg = u32::from(self.eva);
+            let evb_reg = u32::from(self.evb);
+            let no_window = (self.disp_cnt & 0xE000) == 0;
+            for i in 0..256 {
+                let val1 = top[i];
+                let val2 = bot[i];
+                let target2 = Self::target2_bit(val2);
+                if (blend_cnt & target2) == 0 {
+                    self.output_line[i] = val1;
+                } else if (val1 & 0x8000_0000) != 0 {
+                    let (eva, evb) = if (val1 & 0x4000_0000) != 0 {
+                        let a = (val1 >> 24) & 0x1F;
+                        (a, 16 - a)
+                    } else {
+                        (eva_reg, evb_reg)
+                    };
+                    self.output_line[i] = color_blend4(val1, val2, eva, evb);
+                } else if (val1 & 0x4000_0000) != 0 {
+                    self.output_line[i] = color_blend5(val1, val2);
+                } else if (blend_cnt & (val1 >> 24)) != 0
+                    && (no_window || (self.window_mask[i] & 0x20) != 0)
+                {
+                    self.output_line[i] = color_blend4(val1, val2, eva_reg, evb_reg);
+                } else {
+                    self.output_line[i] = val1;
+                }
+            }
+            return;
+        }
+
+        let evy = u32::from(self.evy);
+        let no_window = (self.disp_cnt & 0xE000) == 0;
+        let is_up = effect == 2;
+        if !has_target2 {
+            for i in 0..256 {
+                let val1 = top[i];
+                let flag1 = if (val1 & 0x8000_0000) != 0 {
+                    0x10
+                } else if (val1 & 0x4000_0000) != 0 {
+                    0x01
+                } else {
+                    val1 >> 24
+                };
+                if (blend_cnt & flag1) != 0 && (no_window || (self.window_mask[i] & 0x20) != 0) {
+                    self.output_line[i] = if is_up {
+                        color_brightness_up(val1, evy, 0x8)
+                    } else {
+                        color_brightness_down(val1, evy, 0x7)
+                    };
+                } else {
+                    self.output_line[i] = val1;
+                }
+            }
+            return;
+        }
+
         for i in 0..256 {
             self.output_line[i] = self.color_composite(i, top[i], bot[i]);
         }
