@@ -57,6 +57,8 @@ pub const IRQ_GXFIFO: u32 = 21;
 pub const IRQ_LID_OPEN: u32 = 22;
 /// IRQ bit: ARM7 SPI transfer done (`23`).
 pub const IRQ_SPI: u32 = 23;
+/// IRQ bit: ARM7 Wi-Fi (`24`).
+pub const IRQ_WIFI: u32 = 24;
 
 /// `cpu_stop` mask for any running ARM9 DMA channel.
 pub const CPU_STOP_DMA9: u32 = 0x0000_000F;
@@ -70,7 +72,9 @@ pub const CPU_STOP_SLEEP: u32 = 1 << 30;
 pub const CPU_STOP_GX_STALL: u32 = 1 << 31;
 
 /// Minimal non-network Wi-Fi I/O and 8 KB RAM stub (`0x04800000..0x04810000`)
-/// so retail games that probe/initialize the wireless chip at boot succeed cleanly.
+/// matching melonDS's non-network register, power-state, and `Event_Wifi` microsecond
+/// timer behavior so retail games that initialize the wireless hardware at boot run
+/// identically.
 #[derive(Clone)]
 pub struct WifiStub {
     ram: Box<[u8; 0x2000]>,
@@ -78,7 +82,15 @@ pub struct WifiStub {
     bb_regs: [u8; 0x100],
     bb_regs_ro: [u8; 0x100],
     random: u16,
+    enabled: bool,
     power_on: bool,
+    timer_error: i32,
+    us_timestamp: u64,
+    us_counter: u64,
+    us_compare: u64,
+    block_beacon_irq14: bool,
+    cmd_counter: u32,
+    us_until_power_on: i32,
 }
 
 impl Default for WifiStub {
@@ -88,6 +100,9 @@ impl Default for WifiStub {
 }
 
 impl WifiStub {
+    const TIMER_INTERVAL: u32 = 8;
+    const TIME_CHECK_MASK: u32 = !(Self::TIMER_INTERVAL - 1);
+
     /// Creates and resets a Wi-Fi hardware stub.
     #[must_use]
     pub fn new() -> Self {
@@ -97,23 +112,48 @@ impl WifiStub {
             bb_regs: [0; 0x100],
             bb_regs_ro: [0; 0x100],
             random: 1,
+            enabled: false,
             power_on: false,
+            timer_error: 0,
+            us_timestamp: 0,
+            us_counter: 0,
+            us_compare: 0,
+            block_beacon_irq14: false,
+            cmd_counter: 0,
+            us_until_power_on: 0,
         };
-        w.reset();
+        w.reset(0x20);
         w
     }
 
-    /// Resets Wi-Fi stub registers and RAM.
-    pub fn reset(&mut self) {
+    /// Resets Wi-Fi stub registers and RAM for firmware `console_type` (`0x20`/`0x43` = DS Lite).
+    pub fn reset(&mut self, console_type: u8) {
         self.ram.fill(0);
         self.io.fill(0);
         self.bb_regs.fill(0);
         self.bb_regs_ro.fill(0);
         self.random = 1;
+        self.enabled = false;
         self.power_on = false;
+        self.timer_error = 0;
+        self.us_timestamp = 0;
+        self.us_counter = 0;
+        self.us_compare = 0;
+        self.block_beacon_irq14 = false;
+        self.cmd_counter = 0;
+        self.us_until_power_on = 0;
 
-        self.io[0x000] = 0x1440; // W_ID
-        self.io[0x03C >> 1] = 0x0200; // W_POWERSTATE (powered down initially)
+        self.io[0x000] = match console_type {
+            0x20 | 0x43 | 0x57 => 0xC340, // DS Lite / iQue DS Lite / DSi
+            _ => 0x1440,                  // DS / iQue DS
+        };
+        self.io[0x018 >> 1] = 0xFFFF;
+        self.io[0x01A >> 1] = 0xFFFF;
+        self.io[0x01C >> 1] = 0xFFFF;
+        self.io[0x020 >> 1] = 0xFFFF;
+        self.io[0x022 >> 1] = 0xFFFF;
+        self.io[0x024 >> 1] = 0xFFFF;
+        self.io[0x036 >> 1] = 0x0001; // W_PowerUS
 
         let fixed = [
             (0x00usize, 0x6Du8),
@@ -148,9 +188,192 @@ impl WifiStub {
         }
     }
 
-    /// Updates `POWCNT2` bit 1 (Wi-Fi power).
-    pub fn set_power_cnt(&mut self, val: u16) {
-        self.power_on = (val & 2) != 0;
+    fn schedule_timer(&mut self, first: bool, sched: &mut Scheduler, now: u64) -> Option<u64> {
+        if first {
+            self.timer_error = 0;
+        }
+        let mut cycles = 33_513_982_i32 * Self::TIMER_INTERVAL as i32;
+        cycles -= self.timer_error;
+        let delay = (cycles + 999_999) / 1_000_000;
+        self.timer_error = (delay * 1_000_000) - cycles;
+        sched.schedule(EventId::Wifi, !first, now, delay, 0, 0)
+    }
+
+    fn update_power_on(&mut self, sched: &mut Scheduler, now: u64) -> Option<u64> {
+        let on = self.enabled && (self.io[0x036 >> 1] & 1) == 0;
+        if on == self.power_on {
+            return None;
+        }
+        self.power_on = on;
+        if on {
+            self.schedule_timer(true, sched, now)
+        } else {
+            sched.cancel(EventId::Wifi);
+            None
+        }
+    }
+
+    /// Updates `POWCNT2` bit 1 (Wi-Fi power). Returns scheduled `EventId::Wifi` timestamp if started.
+    pub fn set_power_cnt(&mut self, val: u16, sched: &mut Scheduler, now: u64) -> Option<u64> {
+        self.enabled = (val & 2) != 0;
+        self.update_power_on(sched, now)
+    }
+
+    fn set_irq_bit(&mut self, irq: u32) -> bool {
+        let old = self.io[0x010 >> 1] & self.io[0x012 >> 1];
+        self.io[0x010 >> 1] |= 1 << irq;
+        let new = self.io[0x010 >> 1] & self.io[0x012 >> 1];
+        old == 0 && new != 0
+    }
+
+    fn set_status(&mut self, status: u16) {
+        const RFPINS: [u16; 10] = [0x04, 0x84, 0, 0x46, 0, 0x84, 0x87, 0, 0x46, 0x04];
+        self.io[0x214 >> 1] = status;
+        self.io[0x19C >> 1] = RFPINS[status as usize];
+    }
+
+    fn update_power_status(&mut self, mut power: i32) -> bool {
+        let mut curflags = 0i32;
+        if self.io[0x034 >> 1] == 1 {
+            curflags |= 1;
+        }
+        if (self.io[0x03C >> 1] & (1 << 9)) == 0 {
+            curflags |= 2;
+        }
+        let mut reqflags = curflags;
+
+        if (self.io[0x040 >> 1] & (1 << 15)) != 0 {
+            reqflags = if (self.io[0x040 >> 1] & 1) != 0 { 0 } else { 3 };
+        } else if (self.io[0x004 >> 1] & 1) == 0 {
+            reqflags = 0;
+        } else {
+            if power == 0 {
+                if (self.io[0x03C >> 1] & 0x0202) == 0x0202 {
+                    power = 1;
+                } else if (self.io[0x03C >> 1] & 0x0201) == 0x0001 {
+                    power = -1;
+                }
+            }
+            if power == -1 && (self.io[0x048 >> 1] & 1) != 0 {
+                power = 0;
+            }
+            if power == 1 {
+                reqflags = 3;
+            } else if power == -1 {
+                reqflags = if self.io[0x048 >> 1] != 0 { 3 } else { 0 };
+            } else if (self.io[0x048 >> 1] & 2) != 0 {
+                reqflags = 3;
+            }
+        }
+
+        if reqflags == curflags {
+            return false;
+        }
+
+        if (reqflags & 1) != 0 {
+            if (curflags & 1) == 0 {
+                self.io[0x034 >> 1] = 1;
+                self.set_status(1);
+            }
+        } else {
+            self.io[0x034 >> 1] = 0;
+            self.set_status(9);
+        }
+
+        let mut raise_irq = false;
+        if (reqflags & 2) != 0 {
+            self.io[0x03C >> 1] |= 1 << 8;
+            if (curflags & 2) == 0 && self.us_until_power_on == 0 {
+                self.us_until_power_on = -2048;
+                raise_irq |= self.set_irq_bit(11);
+            }
+        } else {
+            self.io[0x03C >> 1] &= !(1 << 0);
+            self.io[0x03C >> 1] &= !(1 << 8);
+            self.io[0x03C >> 1] |= 1 << 9;
+            self.us_until_power_on = 0;
+        }
+        raise_irq
+    }
+
+    fn set_irq14(&mut self, source: i32) -> bool {
+        if source != 2 {
+            self.io[0x11C >> 1] = self.io[0x08C >> 1];
+        }
+        if self.block_beacon_irq14 && source == 1 {
+            return false;
+        }
+        if (self.io[0x0EA >> 1] & 1) == 0 {
+            return false;
+        }
+        let raise = self.set_irq_bit(14);
+        self.io[0x134 >> 1] = 0xFFFF;
+        self.io[0x0B0 >> 1] &= 0xFFF2;
+        if self.io[0x088 >> 1] == 0 {
+            self.io[0x088 >> 1] = self.io[0x08E >> 1];
+        }
+        self.io[0x088 >> 1] = self.io[0x088 >> 1].wrapping_sub(1);
+        raise
+    }
+
+    /// Advances the 8-microsecond `EventId::Wifi` timer. Returns `(raise_arm7_irq, next_event_ts)`.
+    pub fn us_timer(&mut self, sched: &mut Scheduler, now: u64) -> (bool, Option<u64>) {
+        self.us_timestamp = self.us_timestamp.wrapping_add(u64::from(Self::TIMER_INTERVAL));
+        let mut raise_irq = false;
+
+        if self.us_until_power_on < 0 {
+            self.us_until_power_on += Self::TIMER_INTERVAL as i32;
+            if self.us_until_power_on >= 0 {
+                self.us_until_power_on = 0;
+                self.io[0x03C >> 1] = 0;
+                self.set_status(1);
+                raise_irq |= self.update_power_status(0);
+            }
+        }
+
+        if self.io[0x0E8 >> 1] != 0 {
+            self.us_counter = self.us_counter.wrapping_add(u64::from(Self::TIMER_INTERVAL));
+            let uspart = (self.us_counter & 0x3FF) as u32;
+            if self.io[0x0EA >> 1] != 0 {
+                let beaconus = (u32::from(self.io[0x11C >> 1]) << 10) | (0x3FF - uspart);
+                if (beaconus & Self::TIME_CHECK_MASK)
+                    == (u32::from(self.io[0x110 >> 1]) & Self::TIME_CHECK_MASK)
+                {
+                    raise_irq |= self.set_irq_bit(15);
+                    if (self.io[0x038 >> 1] & 1) != 0 {
+                        raise_irq |= self.update_power_status(1);
+                    }
+                }
+            }
+            if (uspart & Self::TIME_CHECK_MASK) == 0 {
+                // MS timer (every 1024 us)
+                if self.io[0x11C >> 1] > 0 {
+                    self.io[0x11C >> 1] -= 1;
+                    if self.io[0x11C >> 1] == 0 {
+                        raise_irq |= self.set_irq14(1);
+                    }
+                }
+                if self.io[0x134 >> 1] > 0 {
+                    self.io[0x134 >> 1] -= 1;
+                    if self.io[0x134 >> 1] == 0 {
+                        raise_irq |= self.set_irq_bit(13);
+                        if (self.io[0x006 >> 1] & 7) == 0 && (self.io[0x038 >> 1] & 2) == 0 {
+                            raise_irq |= self.update_power_status(-1);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (self.io[0x0EE >> 1] & 1) != 0 && self.cmd_counter > 0 {
+            self.cmd_counter = self.cmd_counter.saturating_sub(Self::TIMER_INTERVAL);
+        }
+        if self.io[0x10C >> 1] != 0 {
+            self.io[0x10C >> 1] = self.io[0x10C >> 1].saturating_sub(Self::TIMER_INTERVAL as u16);
+        }
+
+        let next = self.schedule_timer(false, sched, now);
+        (raise_irq, next)
     }
 
     /// Reads a 16-bit Wi-Fi register or Wi-Fi RAM halfword.
@@ -168,15 +391,23 @@ impl WifiStub {
         }
         let reg = off & 0xFFE;
         match reg {
-            0x000 => 0x1440,
             0x044 => {
-                // W_RANDOM
                 self.random =
                     (self.random & 1) ^ (((self.random & 0x3FF) << 1) | (self.random >> 10));
                 self.random
             }
-            0x15A => {
-                // W_BB_READ
+            0x0BC => self.io[0x0BC >> 1] & 0x0003,
+            0x0F8 => (self.us_counter & 0xFFFF) as u16,
+            0x0FA => ((self.us_counter >> 16) & 0xFFFF) as u16,
+            0x0FC => ((self.us_counter >> 32) & 0xFFFF) as u16,
+            0x0FE => (self.us_counter >> 48) as u16,
+            0x0F0 => (self.us_compare & 0xFFFF) as u16,
+            0x0F2 => ((self.us_compare >> 16) & 0xFFFF) as u16,
+            0x0F4 => ((self.us_compare >> 32) & 0xFFFF) as u16,
+            0x0F6 => (self.us_compare >> 48) as u16,
+            0x118 => self.cmd_counter.div_ceil(10) as u16,
+            0x15C => {
+                // W_BBRead
                 let cnt = self.io[0x158 >> 1];
                 if (cnt & 0xF000) == 0x6000 {
                     u16::from(self.bb_regs[(cnt & 0xFF) as usize])
@@ -184,43 +415,205 @@ impl WifiStub {
                     0
                 }
             }
-            0x15C | 0x180 => 0, // W_BB_BUSY, W_RF_BUSY
+            0x15E | 0x180 => 0, // W_BBBusy, W_RFBusy
+            0x0B6 => self.io[0x0B6 >> 1] & 0x001F,
+            0x1D0 | 0x1D2 | 0x1D4 | 0x1D6 | 0x1D8 | 0x1DA | 0x1DC | 0x1DE => {
+                let ret = self.io[reg >> 1];
+                self.io[reg >> 1] = 0;
+                ret
+            }
             _ => self.io[reg >> 1],
         }
     }
 
     /// Writes a 16-bit Wi-Fi register or Wi-Fi RAM halfword.
-    pub fn write16(&mut self, addr: u32, val: u16) {
+    /// Returns `(raise_arm7_irq, scheduled_event_ts)`.
+    pub fn write16(
+        &mut self,
+        addr: u32,
+        val: u16,
+        sched: &mut Scheduler,
+        now: u64,
+    ) -> (bool, Option<u64>) {
         if addr >= 0x0481_0000 {
-            return;
+            return (false, None);
         }
         let off = (addr & 0x7FFE) as usize;
         if (0x4000..0x6000).contains(&off) {
             let a = off & 0x1FFE;
             self.ram[a..a + 2].copy_from_slice(&val.to_le_bytes());
-            return;
+            return (false, None);
         }
         if (0x2000..0x4000).contains(&off) {
-            return;
+            return (false, None);
         }
         let reg = off & 0xFFE;
+        let mut raise_irq = false;
+        let mut next_ts = None;
         match reg {
-            0x000 | 0x044 | 0x15A | 0x15C | 0x180 => {}
-            0x010 => self.io[reg >> 1] &= !val, // W_IF acknowledge
-            0x03C => {
-                // W_POWERSTATE
-                self.io[reg >> 1] = (self.io[reg >> 1] & 0x0300) | (val & 0x0003);
-            }
-            0x040 => {
-                // W_POWERFORCE
-                self.io[reg >> 1] = val;
-                if (val & 0x8000) != 0 {
-                    self.io[0x03C >> 1] = if (val & 1) != 0 { 0x0200 } else { 0x0000 };
+            0x000 | 0x044 | 0x15C | 0x15E | 0x180 => {}
+            0x004 => {
+                // W_ModeReset
+                let oldval = self.io[0x004 >> 1];
+                self.io[0x004 >> 1] = val & 0x0001;
+                if (oldval & 1) == 0 && (val & 1) != 0 {
+                    self.io[0x27C >> 1] = 0x0005;
+                    raise_irq |= self.update_power_status(0);
+                } else if (oldval & 1) != 0 && (val & 1) == 0 {
+                    self.io[0x27C >> 1] = 0x000A;
+                    raise_irq |= self.update_power_status(0);
+                }
+                if (val & 0x2000) != 0 {
+                    self.io[0x056 >> 1] = 0;
+                    self.io[0x0C0 >> 1] = 0;
+                    self.io[0x0C4 >> 1] = 0;
+                    self.io[0x1A4 >> 1] = 0;
+                    self.io[0x278 >> 1] = 0x000F;
+                }
+                if (val & 0x4000) != 0 {
+                    self.io[0x006 >> 1] = 0;
+                    self.io[0x008 >> 1] = 0;
+                    self.io[0x00A >> 1] = 0;
+                    self.io[0x018 >> 1] = 0;
+                    self.io[0x01A >> 1] = 0;
+                    self.io[0x01C >> 1] = 0;
+                    self.io[0x020 >> 1] = 0;
+                    self.io[0x022 >> 1] = 0;
+                    self.io[0x024 >> 1] = 0;
+                    self.io[0x028 >> 1] = 0;
+                    self.io[0x02A >> 1] = 0;
+                    self.io[0x02C >> 1] = 0x0707;
+                    self.io[0x02E >> 1] = 0;
+                    self.io[0x050 >> 1] = 0x4000;
+                    self.io[0x052 >> 1] = 0x4800;
+                    self.io[0x084 >> 1] = 0;
+                    self.io[0x0BC >> 1] = 0x0001;
+                    self.io[0x0D0 >> 1] = 0x0401;
+                    self.io[0x0D4 >> 1] = 0x0001;
+                    self.io[0x0E0 >> 1] = 0x0008;
+                    self.io[0x0EC >> 1] = 0x3F03;
+                    self.io[0x194 >> 1] = 0;
+                    self.io[0x198 >> 1] = 0;
+                    self.io[0x1A2 >> 1] = 0x0001;
+                    self.io[0x224 >> 1] = 0x0003;
+                    self.io[0x230 >> 1] = 0x0047;
                 }
             }
+            0x006 => {
+                let v = val & 0x007F;
+                self.io[0x006 >> 1] = v;
+                if (self.io[0x038 >> 1] & 2) != 0 {
+                    if (v & 7) == 1 {
+                        self.io[0x048 >> 1] |= 2;
+                    } else if (v & 7) == 2 {
+                        self.io[0x048 >> 1] = 3;
+                    }
+                    if (v & 7) != 3 {
+                        self.io[0x03C >> 1] &= 0x0300;
+                    }
+                    raise_irq |= self.update_power_status(0);
+                }
+            }
+            0x010 => self.io[0x010 >> 1] &= !val,
+            0x012 => {
+                let old = self.io[0x010 >> 1] & self.io[0x012 >> 1];
+                self.io[0x012 >> 1] = val;
+                let new = self.io[0x010 >> 1] & self.io[0x012 >> 1];
+                raise_irq = old == 0 && new != 0;
+            }
+            0x21C => {
+                let old = self.io[0x010 >> 1] & self.io[0x012 >> 1];
+                self.io[0x010 >> 1] |= val & 0xFBFF;
+                let new = self.io[0x010 >> 1] & self.io[0x012 >> 1];
+                raise_irq = old == 0 && new != 0;
+            }
+            0x028 => self.io[0x028 >> 1] = val & 0x000F,
+            0x02A => self.io[0x02A >> 1] = val & 0x07FF,
+            0x036 => {
+                self.io[0x036 >> 1] = val & 0x0003;
+                next_ts = self.update_power_on(sched, now);
+            }
+            0x038 => {
+                self.io[0x038 >> 1] = val & 0x0003;
+                if (val & 2) != 0 {
+                    let wep = self.io[0x006 >> 1] & 7;
+                    if wep == 1 {
+                        self.io[0x048 >> 1] |= 2;
+                    } else if wep == 2 {
+                        self.io[0x048 >> 1] = 3;
+                    }
+                    raise_irq |= self.update_power_status(0);
+                }
+            }
+            0x03C => {
+                if (self.io[0x006 >> 1] & 7) == 3 {
+                    let mut v = (self.io[0x03C >> 1] & 0x0300) | (val & 0x0003);
+                    if (v & 0x0300) == 0x0200 {
+                        v &= !1;
+                    } else {
+                        v &= !2;
+                    }
+                    if (v & (1 << 9)) == 0 {
+                        v &= !(1 << 8);
+                    }
+                    self.io[0x03C >> 1] = v;
+                    raise_irq |= self.update_power_status(0);
+                }
+            }
+            0x040 => {
+                self.io[0x040 >> 1] = val & 0x8001;
+                raise_irq |= self.update_power_status(0);
+            }
+            0x048 => {
+                self.io[0x048 >> 1] = val & 0x0003;
+                if (self.io[0x038 >> 1] & 2) != 0 {
+                    let wep = self.io[0x006 >> 1] & 7;
+                    if wep == 1 {
+                        self.io[0x048 >> 1] |= 2;
+                    } else if wep == 2 {
+                        self.io[0x048 >> 1] = 3;
+                    }
+                }
+                raise_irq |= self.update_power_status(0);
+            }
+            0x0E8 => self.io[0x0E8 >> 1] = val & 0x0001,
+            0x0EA => {
+                if (val & 2) != 0 {
+                    raise_irq |= self.set_irq14(2);
+                }
+                self.io[0x0EA >> 1] = val & 0x0001;
+            }
+            0x0F8 => self.us_counter = (self.us_counter & !0xFFFF) | u64::from(val),
+            0x0FA => {
+                self.us_counter = (self.us_counter & !0xFFFF_0000) | (u64::from(val) << 16);
+            }
+            0x0FC => {
+                self.us_counter = (self.us_counter & !0xFFFF_0000_0000) | (u64::from(val) << 32);
+            }
+            0x0FE => {
+                self.us_counter =
+                    (self.us_counter & !0xFFFF_0000_0000_0000) | (u64::from(val) << 48);
+            }
+            0x0F0 => {
+                self.us_compare = (self.us_compare & !0xFFFF) | u64::from(val & 0xFC00);
+                if (val & 1) != 0 {
+                    self.block_beacon_irq14 = true;
+                }
+            }
+            0x0F2 => {
+                self.us_compare = (self.us_compare & !0xFFFF_0000) | (u64::from(val) << 16);
+            }
+            0x0F4 => {
+                self.us_compare = (self.us_compare & !0xFFFF_0000_0000) | (u64::from(val) << 32);
+            }
+            0x0F6 => {
+                self.us_compare =
+                    (self.us_compare & !0xFFFF_0000_0000_0000) | (u64::from(val) << 48);
+            }
+            0x118 => self.cmd_counter = u32::from(val) * 10,
             0x158 => {
-                // W_BB_CNT
-                self.io[reg >> 1] = val;
+                // W_BBCnt
+                self.io[0x158 >> 1] = val;
                 if (val & 0xF000) == 0x5000 {
                     let id = (val & 0xFF) as usize;
                     if self.bb_regs_ro[id] == 0 {
@@ -228,13 +621,10 @@ impl WifiStub {
                     }
                 }
             }
-            0x156 => {
-                // W_BB_WRITE
-                self.io[0x15A >> 1] = val & 0xFF;
-                self.io[reg >> 1] = val;
-            }
+            0x184 => self.io[0x184 >> 1] = val & 0x413F,
             _ => self.io[reg >> 1] = val,
         }
+        (raise_irq, next_ts)
     }
 }
 
@@ -487,7 +877,8 @@ impl Bus {
         let _ = self.spu.reset(&mut self.scheduler, 0);
         self.spi.reset();
         let _ = self.rtc.reset(&mut self.scheduler, 0);
-        self.wifi.reset();
+        let console_type = self.spi.firmware_mem.firmware.data[0x1D];
+        self.wifi.reset(console_type);
     }
 
     // ---- Bus timing tables ----
@@ -1294,7 +1685,7 @@ impl Bus {
     }
 
     fn dispatch_event(&mut self, evt: EventId, func_id: u32, param: u32) {
-        let now = self.scheduler.sys_timestamp;
+        let now = self.current_sys_ts();
         match evt {
             EventId::Lcd => match func_id {
                 LCD_START_HBLANK => {
@@ -1313,7 +1704,15 @@ impl Bus {
             EventId::Spu => {
                 self.dispatch_spu_mix(param, now);
             }
-            EventId::Wifi => {}
+            EventId::Wifi => {
+                let (irq, next) = self.wifi.us_timer(&mut self.scheduler, now);
+                if irq {
+                    self.set_irq(1, IRQ_WIFI);
+                }
+                if let Some(ts) = next {
+                    self.reschedule(ts);
+                }
+            }
             EventId::Rtc => {
                 let (irq, next) = self.rtc.clock_timer(self.rcnt, &mut self.scheduler, now);
                 if irq {
@@ -2641,7 +3040,10 @@ impl Bus {
                 let change = self.power_control7 ^ val;
                 self.power_control7 = val & 0x0003;
                 self.spu.set_power_cnt(u32::from(val & 1));
-                self.wifi.set_power_cnt(val & 2);
+                let now = self.current_sys_ts();
+                if let Some(ts) = self.wifi.set_power_cnt(val & 2, &mut self.scheduler, now) {
+                    self.reschedule(ts);
+                }
                 if (change & 2) != 0 {
                     self.update_wifi_timings();
                 }
@@ -2759,7 +3161,10 @@ impl Bus {
                 let change = self.power_control7 ^ v16;
                 self.power_control7 = v16 & 0x0003;
                 self.spu.set_power_cnt(u32::from(v16 & 1));
-                self.wifi.set_power_cnt(v16 & 2);
+                let now = self.current_sys_ts();
+                if let Some(ts) = self.wifi.set_power_cnt(v16 & 2, &mut self.scheduler, now) {
+                    self.reschedule(ts);
+                }
                 if (change & 2) != 0 {
                     self.update_wifi_timings();
                 }
@@ -3295,7 +3700,14 @@ impl ArmBus for Bus {
             0x0400_0000 => self.arm7_io_write16(addr, val, pc),
             0x0480_0000 => {
                 if addr < 0x0481_0000 && (self.power_control7 & 2) != 0 {
-                    self.wifi.write16(addr, val);
+                    let now = self.current_sys_ts();
+                    let (irq, next) = self.wifi.write16(addr, val, &mut self.scheduler, now);
+                    if irq {
+                        self.set_irq(1, IRQ_WIFI);
+                    }
+                    if let Some(ts) = next {
+                        self.reschedule(ts);
+                    }
                 }
             }
             0x0600_0000 | 0x0680_0000 => self.gpu.vram.write_arm7_16(addr, val),
@@ -3326,8 +3738,23 @@ impl ArmBus for Bus {
             0x0400_0000 => self.arm7_io_write32(addr, val, pc),
             0x0480_0000 => {
                 if addr < 0x0481_0000 && (self.power_control7 & 2) != 0 {
-                    self.wifi.write16(addr, (val & 0xFFFF) as u16);
-                    self.wifi.write16(addr + 2, (val >> 16) as u16);
+                    let now = self.current_sys_ts();
+                    let (irq0, next0) =
+                        self.wifi.write16(addr, (val & 0xFFFF) as u16, &mut self.scheduler, now);
+                    if irq0 {
+                        self.set_irq(1, IRQ_WIFI);
+                    }
+                    if let Some(ts) = next0 {
+                        self.reschedule(ts);
+                    }
+                    let (irq1, next1) =
+                        self.wifi.write16(addr + 2, (val >> 16) as u16, &mut self.scheduler, now);
+                    if irq1 {
+                        self.set_irq(1, IRQ_WIFI);
+                    }
+                    if let Some(ts) = next1 {
+                        self.reschedule(ts);
+                    }
                 }
             }
             0x0600_0000 | 0x0680_0000 => self.gpu.vram.write_arm7_32(addr, val),

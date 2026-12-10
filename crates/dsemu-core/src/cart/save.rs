@@ -30,6 +30,7 @@ pub struct CartSave {
     pub(crate) cmd: u8,
     pub(crate) addr: u32,
     pub(crate) status: u8,
+    pub(crate) save_len: u32,
 
     // Optional IR transceiver wrapper (0 = none, 1 = Walk with Me, 2 = Pokemon).
     pub(crate) ir_version: u8,
@@ -73,6 +74,7 @@ impl CartSave {
             cmd: 0,
             addr: 0,
             status: 0,
+            save_len: 0,
             ir_version,
             ir_cmd: 0,
             ir_pos: 0,
@@ -85,6 +87,7 @@ impl CartSave {
         self.cmd = 0;
         self.addr = 0;
         self.status = 0;
+        self.save_len = 0;
         self.ir_cmd = 0;
         self.ir_pos = 0;
     }
@@ -105,10 +108,11 @@ impl CartSave {
         self.ir_pos = 0;
     }
 
-    /// Releases SPI chip-select and clears the write-enable latch if dirty.
+    /// Releases SPI chip-select and clears the write-enable latch if bytes were written in this command.
     pub fn spi_release(&mut self) {
-        if (self.status & (1 << 1)) != 0 && self.dirty {
+        if (self.status & (1 << 1)) != 0 && self.save_len > 0 {
             self.status &= !(1 << 1);
+            self.save_len = 0;
         }
     }
 
@@ -177,12 +181,14 @@ impl CartSave {
             0x02 | 0x0A => {
                 if self.pos < 2 {
                     self.addr = u32::from(val);
+                    self.save_len = 0;
                 } else {
                     if (self.status & (1 << 1)) != 0 {
                         let off = if self.cmd == 0x0A { 0x100 } else { 0 };
                         let idx = ((self.addr + off) & 0x1FF) as usize;
                         self.data[idx] = val;
                         self.dirty = true;
+                        self.save_len += 1;
                     }
                     self.addr = self.addr.wrapping_add(1);
                 }
@@ -218,11 +224,13 @@ impl CartSave {
             0x02 => {
                 if self.pos <= addr_size {
                     self.addr = (self.addr << 8) | u32::from(val);
+                    self.save_len = 0;
                 } else {
                     if (self.status & (1 << 1)) != 0 {
                         let idx = (self.addr & mask) as usize;
                         self.data[idx] = val;
                         self.dirty = true;
+                        self.save_len += 1;
                     }
                     self.addr = self.addr.wrapping_add(1);
                 }
@@ -250,11 +258,13 @@ impl CartSave {
             0x02 => {
                 if self.pos <= 3 {
                     self.addr = (self.addr << 8) | u32::from(val);
+                    self.save_len = 0;
                 } else {
                     if (self.status & (1 << 1)) != 0 {
                         let idx = (self.addr & mask) as usize;
                         self.data[idx] = 0;
                         self.dirty = true;
+                        self.save_len += 1;
                     }
                     self.addr = self.addr.wrapping_add(1);
                 }
@@ -274,11 +284,13 @@ impl CartSave {
             0x0A => {
                 if self.pos <= 3 {
                     self.addr = (self.addr << 8) | u32::from(val);
+                    self.save_len = 0;
                 } else {
                     if (self.status & (1 << 1)) != 0 {
                         let idx = (self.addr & mask) as usize;
                         self.data[idx] = val;
                         self.dirty = true;
+                        self.save_len += 1;
                     }
                     self.addr = self.addr.wrapping_add(1);
                 }
@@ -300,6 +312,7 @@ impl CartSave {
             0xD8 => {
                 if self.pos <= 3 {
                     self.addr = (self.addr << 8) | u32::from(val);
+                    self.save_len = 0;
                 }
                 if self.pos == 3 && (self.status & (1 << 1)) != 0 {
                     for _ in 0..0x10000 {
@@ -308,12 +321,14 @@ impl CartSave {
                         self.addr = self.addr.wrapping_add(1);
                     }
                     self.dirty = true;
+                    self.save_len = 0x10000;
                 }
                 0
             }
             0xDB => {
                 if self.pos <= 3 {
                     self.addr = (self.addr << 8) | u32::from(val);
+                    self.save_len = 0;
                 }
                 if self.pos == 3 && (self.status & (1 << 1)) != 0 {
                     for _ in 0..0x100 {
@@ -322,10 +337,44 @@ impl CartSave {
                         self.addr = self.addr.wrapping_add(1);
                     }
                     self.dirty = true;
+                    self.save_len = 0x100;
                 }
                 0
             }
             _ => 0xFF,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_eeprom_writes_preserve_wren_until_write_release() {
+        let mut save = CartSave::new(2, 0, None);
+
+        // First write transaction: WREN -> release -> WRITE 0x11 at 0x0010 -> release.
+        save.spi_select();
+        save.spi_transfer(0x06);
+        save.spi_release();
+        save.spi_select();
+        for b in [0x02u8, 0x00, 0x10, 0x11] {
+            save.spi_transfer(b);
+        }
+        save.spi_release();
+        assert_eq!(save.data[0x10], 0x11);
+        assert!(save.dirty);
+
+        // Second write transaction while dirty is still true must keep WREN latched across release.
+        save.spi_select();
+        save.spi_transfer(0x06);
+        save.spi_release();
+        save.spi_select();
+        for b in [0x02u8, 0x00, 0x11, 0x22] {
+            save.spi_transfer(b);
+        }
+        save.spi_release();
+        assert_eq!(save.data[0x11], 0x22);
     }
 }

@@ -55,11 +55,10 @@ impl Nds {
     pub fn reset(&mut self) {
         self.arm9.cp15_reset(&self.bus);
         self.bus.reset();
+        self.bus.rtc.set_date_time(2000, 1, 1, 0, 0, 0);
         self.sync_arm9_timings();
         self.arm9.reset(&mut self.bus);
         self.arm7.reset(&mut self.bus);
-        self.arm9.state.cycles = 0;
-        self.arm7.state.cycles = 0;
     }
 
     /// Loads an `.nds` ROM (with optional initial save bytes), resets, and performs NTR direct boot.
@@ -256,8 +255,6 @@ impl Nds {
 
         self.arm9.jump_to(&mut self.bus, arm9_entry, false);
         self.arm7.jump_to(&mut self.bus, arm7_entry, false);
-        self.arm9.state.cycles = 0;
-        self.arm7.state.cycles = 0;
 
         self.bus.set_ex_mem_cnt(0, 0xE880, 0xFFFF);
         self.bus.set_ex_mem_cnt(1, 0x0080, 0x00FF);
@@ -271,7 +268,7 @@ impl Nds {
 
         self.bus.power_control7 = 0x0001;
         self.bus.spu.set_power_cnt(1);
-        self.bus.wifi.set_power_cnt(0);
+        let _ = self.bus.wifi.set_power_cnt(0, &mut self.bus.scheduler, 0);
 
         self.bus.rcnt = 0x8000;
 

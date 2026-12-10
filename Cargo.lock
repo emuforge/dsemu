@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "dsemu-core"
 version = "0.1.0"
+
+[[package]]
+name = "dsemu-dev"
+version = "0.1.0"
+dependencies = [
+ "dsemu-core",
+]
