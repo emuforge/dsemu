@@ -18,13 +18,13 @@ that every emuforge core has, and emulates the Nintendo DS's hardware. **State**
 | Standard button mapping, with every control able to be mapped again | done |
 | The console's own saves (EEPROM, Flash, FRAM) | done |
 | Ten savestate slots for each game, with pictures, and starting from a state | done |
-| Settings kept between runs, and changed while a game runs (screen layout including Hybrid Top/Bottom, screen gap, render scale, FXAA, texture filtering, GPU) | done |
+| Settings kept between runs, and changed while a game runs (screen layout including Hybrid Top/Bottom, screen gap, render scale, FXAA, texture filtering, GPU, CPU backend) | done |
 | Rewind and fast forward, from forge | done |
 | 3D picture options (render scale 1x-8x, FXAA, nearest/bilinear/anisotropic 4x/16x) | done |
 | Widescreen | not for this console (fixed 256x192 dual LCDs) |
 | Rumble | planned |
 | Disc/disk drive speed | not for this console (solid-state cartridges) |
-| CPU execution backend choice (`--cpu`) | planned (interpreter done) |
+| CPU execution backend choice (`--cpu`: Automatic, JIT, Interpreter) | done |
 
 ## The console's hardware
 

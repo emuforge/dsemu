@@ -7,7 +7,7 @@ on dsemu belongs in its compatibility database on emuforge.org, and never here.
 
 | Subsystem | State | Notes |
 |---|---|---|
-| CPUs (ARM946E-S + ARM7TDMI) | working | Cycle-exact interpreter port from melonDS (`068ef39`), `#![forbid(unsafe_code)]` |
+| CPUs (ARM946E-S + ARM7TDMI) | working | Cycle-exact interpreter in `dsemu-core` (`#![forbid(unsafe_code)]`) plus optional `dsemu-jit` Cranelift block recompiler (`--cpu automatic`, `jit`, `interpreter`) with 16 KB FastMem LUTs, tail-call L1 chaining, and idle-loop skipping |
 | Memory, Bus, IPC, Timers, DMA | working | Dual-CPU scheduler, waitstate tables, Main RAM DMA burst timings, IPC FIFOs |
 | Built-in BIOS & SPI Firmware | working | Pure-Rust FreeBIOS generator (BSD-2-Clause, byte-identical to melonDS) + generated `dsemu` SPI firmware + direct boot |
 | Slot-1 Cartridges & Saves | working | Retail ROM (KEY1/KEY2), EEPROM (512 B, 8 KB, 64 KB, 128 KB), Flash (256 KB-1 MB), IR wrapper; NAND saves not implemented |
@@ -20,14 +20,15 @@ on dsemu belongs in its compatibility database on emuforge.org, and never here.
 ## The app and tools
 
 - `apps/dsemu`: standalone `forge-app` desktop frontend with GPU-first Vulkan rendering (automatic
-  GPU selection with zero-copy Vulkan-to-OpenGL sharing and CPU software fallback), Vertical,
+  GPU selection with zero-copy Vulkan-to-OpenGL sharing and CPU software fallback), automatic
+  CPU selection (Cranelift JIT on native hosts with interpreter fallback on WebAssembly), Vertical,
   Horizontal, Hybrid Top, Hybrid Bottom, and single-screen layouts, configurable screen gap,
   1x-8x render scale, FXAA, nearest/bilinear/anisotropic texture filtering, scaled multi-rect
   touchscreen mapping, savestates, battery save persistence, controls menu, and Linux desktop
   metadata (`packaging/linux/`).
 - `apps/dsemu-libretro`: libretro core via `forge-libretro`, verified with `forge-libretro-check`.
 - `apps/dsemu-dev`: headless developer CLI (`run` for lockstep state/framebuffer hashes and PPM
-  dumps, `bench` for FPS profiling).
+  dumps, `bench`, `vk-bench`, `vk-compare`, `jit-compare`, `jit-bench`, and `state-bench`).
 - `apps/dsemu-lab`: `forge-sweep` compatibility and determinism lab using lowercase SHA-1 of the
   complete `.nds` ROM file (`identify`, `steady`, `sweep`).
 

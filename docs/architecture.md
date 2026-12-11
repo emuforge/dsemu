@@ -5,8 +5,9 @@
 ## Workspace Layout
 
 - `crates/dsemu-core`: Safe Rust (`#![forbid(unsafe_code)]`) Nintendo DS (NTR) emulator core.
+- `crates/dsemu-jit`: Optional Cranelift ARM9/ARM7 block recompiler (`forge-jit-memory` W^X heap, 16 KB FastMem read/write LUTs with zero-cost SMC page protection, `CallConv::Tail` L1 block chaining, idle-loop skipping, and per-frame compile budgeting).
 - `crates/dsemu-vulkan`: Lean uber-shader Vulkan 3D rasterizer, layered 2D/3D screen compositor, hi-res `DISPCAPCNT` capture tracker, layout/FXAA presenter, and Unix zero-copy `Screen::share` buffer ring (`ash`).
-- `apps/dsemu`: Standalone desktop application built on `forge-app` (GPU-first Vulkan with CPU fallback, Vertical/Horizontal/Hybrid/single layouts, touchscreen pointer mapping, gamepad/keyboard input, savestates).
+- `apps/dsemu`: Standalone desktop application built on `forge-app` (GPU-first Vulkan with CPU fallback, Automatic JIT/Interpreter CPU selection, Vertical/Horizontal/Hybrid/single layouts, touchscreen pointer mapping, gamepad/keyboard input, savestates).
 - `apps/dsemu-libretro`: Libretro core built on `forge-libretro`.
 - `apps/dsemu-dev`: Developer CLI for lockstep verification, frame dumps, and benchmarking.
 - `apps/dsemu-lab`: Automated ROM sweep and determinism runner built on `forge-sweep`.
@@ -21,7 +22,7 @@
 
 ## Internal Boundaries
 
-- **`ArmBus` and `CpuBackend` (`arm`):** Decouples CPU execution from bus and memory details.
+- **`ArmBus`, `CpuBackend`, and `CpuJitBackend` (`arm`):** Decouples CPU execution from bus and memory details and allows optional native JIT backends (`dsemu-jit`) to plug into `Nds::run_frame_with_backends` while keeping `dsemu-core` `#![forbid(unsafe_code)]`.
 - **`Gpu3dRenderer` (`gpu::gpu3d_soft`) and `HwGraphicsBackend` (`gpu::hw`):** Decouples the 3D Geometry Engine (`Gpu3d`) and per-scanline 2D engines (`Gpu2d`) from both the deterministic software rasterizer (`SoftRenderer3d`) and hardware backends (`dsemu-vulkan`).
 - **`SpuBus` (`spu`):** Decouples SPU DMA reads and sound capture writes from concrete bus ownership.
 
