@@ -25,7 +25,9 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 
 - Every crate has `#![forbid(unsafe_code)]` except `crates/dsemu-vulkan` (`#![deny(unsafe_code)]`
   at the crate root, with `unsafe` isolated to `vulkan.rs` and `share.rs` for `ash` Vulkan FFI
-  and Unix FD export), where every `unsafe` block documents why it is sound.
+  and Unix FD export) and `crates/dsemu-jit` (`#![deny(unsafe_code)]` at the crate root, with
+  `unsafe` isolated to `runtime.rs` for calling Cranelift machine code in `forge-jit-memory`
+  and `extern "C"` bus helpers), where every `unsafe` block documents why it is sound.
 - `crates/dsemu-core` is a core that others build on, through emuforge's own
   interface. It has no code for libretro or any other front end. Its settings are
   data. A game can be unloaded and another loaded, and several cores can run at

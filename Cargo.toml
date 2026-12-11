@@ -20,6 +20,7 @@ forge-state = { git = "https://github.com/emuforge/forge", rev = "ca0ec15e445630
 forge-app = { git = "https://github.com/emuforge/forge", rev = "ca0ec15e445630831553348672151e1bf5bb01ea" }
 forge-libretro = { git = "https://github.com/emuforge/forge", rev = "ca0ec15e445630831553348672151e1bf5bb01ea" }
 forge-sweep = { git = "https://github.com/emuforge/forge", rev = "ca0ec15e445630831553348672151e1bf5bb01ea" }
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "ca0ec15e445630831553348672151e1bf5bb01ea" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

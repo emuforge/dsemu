@@ -1,0 +1,22 @@
+[package]
+name = "dsemu-jit"
+description = "Optional Cranelift block recompiler for ARM946E-S and ARM7TDMI in dsemu."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dsemu-core = { path = "../dsemu-core" }
+# Cranelift (Apache-2.0 WITH LLVM-exception).
+cranelift-codegen = "0.128.4"
+cranelift-frontend = "0.128.4"
+cranelift-native = "0.128.4"
+# Dual-mapped executable code memory from forge (MPL-2.0).
+forge-jit-memory.workspace = true
