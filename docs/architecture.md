@@ -1,27 +1,27 @@
 # Architecture
 
-`dsemu` separates the Nintendo DS hardware core from frontends and tooling, with explicit internal trait boundaries so ground-up performance optimizations, JIT backends, and hardware 3D renderers can be added without breaking lockstep accuracy.
+`dsemu` separates the Nintendo DS hardware core from frontends and tooling behind clean internal trait boundaries.
 
 ## Workspace Layout
 
 - `crates/dsemu-core`: Safe Rust (`#![forbid(unsafe_code)]`) Nintendo DS (NTR) emulator core.
 - `apps/dsemu`: Standalone desktop application built on `forge-app` (dual-screen layouts, touchscreen pointer mapping, gamepad/keyboard input, savestates).
 - `apps/dsemu-libretro`: Libretro core built on `forge-libretro`.
-- `apps/dsemu-dev`: Developer CLI for lockstep comparison against melonDS, execution traces, frame dumps, and profiling.
-- `apps/dsemu-lab`: Automated ROM sweep and compatibility runner built on `forge-sweep`.
+- `apps/dsemu-dev`: Developer CLI for lockstep verification, frame dumps, and benchmarking.
+- `apps/dsemu-lab`: Automated ROM sweep and determinism runner built on `forge-sweep`.
 
 ## Core Ownership Model
 
 `Nds` owns three sibling structs with no interior mutability (`RefCell`) and no raw pointers:
 
-- `Arm9`: ARM946E-S CPU state, CP15, Protection Unit page maps, 32 KB ITCM, 16 KB DTCM, and cached per-4 KB page timing table.
-- `Arm7`: ARM7TDMI CPU state.
+- `Arm9`: ARM946E-S CPU state, CP15, 32 KB ITCM, 16 KB DTCM, and a unified 4 MB per-4 KB page timing and active-mode Protection Unit permission table.
+- `Arm7`: ARM7TDMI CPU state and cached code waitstate row.
 - `Bus`: All shared and private RAMs (4 MB Main RAM, 32 KB Shared WRAM, 64 KB ARM7 WRAM), built-in ARM9/ARM7 FreeBIOS, waitstate tables, `Scheduler`, `Gpu`, `Spu`, `SpiHost`, `Rtc`, `NdsCartSlot`, `Timers`, `DmaChannel[8]`, `Ipc`, `MathUnit`, and `WifiStub`.
 
-## Extension Boundaries
+## Internal Boundaries
 
-- **`ArmBus` and `CpuBackend` (`arm`):** Decouples CPU execution from bus and memory details so a future JIT backend can sit alongside the cycle-exact interpreter.
-- **`Gpu3dRenderer` (`gpu::gpu3d_soft`):** Decouples the 3D Geometry Engine (`Gpu3d`) from rasterization so a future Vulkan 3D renderer can plug in cleanly.
+- **`ArmBus` and `CpuBackend` (`arm`):** Decouples CPU execution from bus and memory details.
+- **`Gpu3dRenderer` (`gpu::gpu3d_soft`):** Decouples the 3D Geometry Engine (`Gpu3d`) from rasterization (`SoftRenderer3d`).
 - **`SpuBus` (`spu`):** Decouples SPU DMA reads and sound capture writes from concrete bus ownership.
 
 ## Dual-CPU Frame Loop

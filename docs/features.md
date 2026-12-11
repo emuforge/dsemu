@@ -20,11 +20,11 @@ that every emuforge core has, and emulates the Nintendo DS's hardware. **State**
 | Ten savestate slots for each game, with pictures, and starting from a state | done |
 | Settings kept between runs, and changed while a game runs (screen layout, screen gap) | done |
 | Rewind and fast forward, from forge | done |
-| 3D picture options (render scale, antialiasing, anisotropic filtering) | planned (with future Vulkan 3D renderer) |
+| 3D picture options (render scale, antialiasing, anisotropic filtering) | planned |
 | Widescreen | not for this console (fixed 256x192 dual LCDs) |
-| Rumble | planned (optional Slot-2 Rumble Pak) |
+| Rumble | planned |
 | Disc/disk drive speed | not for this console (solid-state cartridges) |
-| CPU execution backend choice (`--cpu`) | planned (interpreter done; JIT planned) |
+| CPU execution backend choice (`--cpu`) | planned (interpreter done) |
 
 ## The console's hardware
 
@@ -37,13 +37,13 @@ that every emuforge core has, and emulates the Nintendo DS's hardware. **State**
 | 3D geometry engine, GXFIFO, matrix stack, lighting, and software rasterizer | done |
 | 16-channel SPU (PCM8, PCM16, IMA-ADPCM, PSG, Noise), sound capture, and hardware mixer | done |
 | Slot-1 retail cartridges: EEPROM (512 B, 8 KB, 64 KB, 128 KB), Flash (256 KB-1 MB), FRAM, IR | done |
-| Slot-1 NAND-save cartridges | planned (deferred pending independent verification) |
+| Slot-1 NAND-save cartridges | planned |
 | Controls: D-pad, A/B/X/Y, L/R, Start/Select, touchscreen stylus, lid close | done |
 | Real-time clock (RTC) | done |
-| Microphone input | stubbed silent (`0x800`; capture omitted) |
-| Slot-2 GBA cartridge bay | planned (deferred; will use MPL-2.0 Flash implementation) |
-| Local wireless / Nintendo Wi-Fi Connection | non-network register/timer stub done; networking deferred |
-| Nintendo DSi (TWL) extensions | planned (deferred) |
+| Microphone input | stubbed silent (`0x800`) |
+| Slot-2 GBA cartridge bay | planned |
+| Local wireless / Nintendo Wi-Fi Connection | non-network register/timer stub done |
+| Nintendo DSi (TWL) extensions | planned |
 
 ## Extras
 

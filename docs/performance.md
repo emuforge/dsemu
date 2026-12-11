@@ -70,14 +70,3 @@ wall time, 0 late frames, 0 audio underruns):
 cargo build --release -p dsemu-dev
 unzip -p "path/to/game.zip" | perf stat -e cycles:u,instructions:u target/release/dsemu-dev bench - 600
 ```
-
-## Future performance work
-
-`dsemu-core` isolates its major hot loops behind clean internal boundaries (`ArmBus`,
-`CpuBackend`, `Gpu3dRenderer`, `SpuBus`) so future ground-up extensions can plug in without
-changing the deterministic standard build:
-
-- **Vulkan 3D renderer:** a ground-up `Gpu3dRenderer` backend for upscaled rendering and lower
-  CPU rasterization cost.
-- **CPU JIT backend:** a ground-up `CpuBackend` dynamic recompiler for ARM9/ARM7 hot blocks while
-  keeping the cycle-exact interpreter as the deterministic standard.

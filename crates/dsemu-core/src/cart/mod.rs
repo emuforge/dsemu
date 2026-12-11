@@ -18,31 +18,54 @@ pub const ROM_XFER_END: u32 = 2;
 
 /// Parsed Nintendo DS ROM header (`0x000..0x200`).
 #[derive(Clone, Debug, Default)]
-#[allow(missing_docs)]
 pub struct NdsHeader {
+    /// 12-byte ASCII game title (`0x000..0x00C`).
     pub game_title: [u8; 12],
+    /// 4-byte ASCII game code (`0x00C..0x010`).
     pub game_code: [u8; 4],
+    /// 2-byte ASCII maker code (`0x010..0x012`).
     pub maker_code: [u8; 2],
+    /// Console unit code (`0x00` = NTR, `0x02` = NTR+TWL, `0x03` = TWL).
     pub unit_code: u8,
+    /// KEY2 encryption seed select (`0x013`).
     pub encryption_seed: u8,
+    /// Cartridge capacity shift (`128 KB << device_capacity`, `0x014`).
     pub device_capacity: u8,
+    /// Region code (`0x01D`).
     pub nds_region: u8,
+    /// ROM revision byte (`0x01E`).
     pub rom_version: u8,
+    /// Autostart flags (`0x01F`).
     pub autostart: u8,
+    /// ARM9 binary offset in ROM (`0x020`).
     pub arm9_rom_offset: u32,
+    /// ARM9 entry point address (`0x024`).
     pub arm9_entry_address: u32,
+    /// ARM9 RAM load address (`0x028`).
     pub arm9_ram_address: u32,
+    /// ARM9 binary size in bytes (`0x02C`).
     pub arm9_size: u32,
+    /// ARM7 binary offset in ROM (`0x030`).
     pub arm7_rom_offset: u32,
+    /// ARM7 entry point address (`0x034`).
     pub arm7_entry_address: u32,
+    /// ARM7 RAM load address (`0x038`).
     pub arm7_ram_address: u32,
+    /// ARM7 binary size in bytes (`0x03C`).
     pub arm7_size: u32,
+    /// Normal-mode `ROMCTRL` timing word (`0x060`).
     pub normal_card_control: u32,
+    /// Secure-area `ROMCTRL` timing word (`0x064`).
     pub secure_card_control: u32,
+    /// CRC-16 of the 2 KB secure area (`0x06C`).
     pub secure_area_crc: u16,
+    /// Total header size in bytes (`0x084`).
     pub header_size: u32,
+    /// CRC-16 of header bytes `0x000..0x15E` (`0x15E`).
     pub header_crc: u16,
+    /// DSi modcrypt/region start offset (`0x092`).
     pub dsi_region_start: u16,
+    /// DSi region mask (`0x1BF`).
     pub dsi_region_mask: u32,
 }
 

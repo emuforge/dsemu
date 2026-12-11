@@ -9,12 +9,12 @@ on dsemu belongs in its compatibility database on emuforge.org, and never here.
 |---|---|---|
 | CPUs (ARM946E-S + ARM7TDMI) | working | Cycle-exact interpreter port from melonDS (`068ef39`), `#![forbid(unsafe_code)]` |
 | Memory, Bus, IPC, Timers, DMA | working | Dual-CPU scheduler, waitstate tables, Main RAM DMA burst timings, IPC FIFOs |
-| Built-in BIOS & SPI Firmware | working | Pure-Rust FreeBIOS generator (BSD-2-Clause, byte-identical to melonDS) + generated SPI firmware + direct boot |
-| Slot-1 Cartridges & Saves | working | Retail ROM (KEY1/KEY2), EEPROM (512 B, 8 KB, 64 KB, 128 KB), Flash (256 KB-1 MB), IR wrapper; NAND carts deferred |
-| 2D Graphics (Engines A & B) | working | Software `GPU2D`, VRAM banks A-I with coherent flat mirrors, display capture, blending, windows, mosaic |
+| Built-in BIOS & SPI Firmware | working | Pure-Rust FreeBIOS generator (BSD-2-Clause, byte-identical to melonDS) + generated `dsemu` SPI firmware + direct boot |
+| Slot-1 Cartridges & Saves | working | Retail ROM (KEY1/KEY2), EEPROM (512 B, 8 KB, 64 KB, 128 KB), Flash (256 KB-1 MB), IR wrapper; NAND saves not implemented |
+| 2D Graphics (Engines A & B) | working | Software `GPU2D`, VRAM banks A-I with coherent flat mirrors, RGB18 palette and OAM sprite caches, display capture, blending, windows, mosaic |
 | 3D Graphics (Geometry + Rasterizer) | working | Full `GPU3D` geometry engine, GXFIFO, matrix stack, lighting, clipping, and `SoftRenderer3d` behind `Gpu3dRenderer` trait |
 | Audio (16-channel SPU) | working | PCM8, PCM16, IMA-ADPCM, PSG, Noise, 2 capture units, deterministic 48 kHz resampler |
-| Input (Buttons + Touchscreen + Lid) | working | Full DS buttons, lid switch, pointer-mapped bottom touchscreen; microphone is a silent stub (`0x800`) |
+| Input (Buttons + Touchscreen + Lid) | working | Full DS buttons, configurable lid switch (unbound by default), pointer-mapped bottom touchscreen; microphone is a silent stub (`0x800`) |
 | Savestates | working | Deterministic versioned `forge-state` snapshots verified with `dsemu-lab steady` |
 
 ## The app and tools
@@ -25,20 +25,17 @@ on dsemu belongs in its compatibility database on emuforge.org, and never here.
 - `apps/dsemu-libretro`: libretro core via `forge-libretro`, verified with `forge-libretro-check`.
 - `apps/dsemu-dev`: headless developer CLI (`run` for lockstep state/framebuffer hashes and PPM
   dumps, `bench` for FPS profiling).
-- `apps/dsemu-lab`: `forge-sweep` compatibility lab using lowercase SHA-1 of the complete `.nds`
-  ROM file (`identify`, `steady`, `sweep`).
-- `apps/dsemu-wasm`: intentionally omitted for now.
+- `apps/dsemu-lab`: `forge-sweep` compatibility and determinism lab using lowercase SHA-1 of the
+  complete `.nds` ROM file (`identify`, `steady`, `sweep`).
 
-## Lockstep verification
+## Verification
 
-Compared frame-by-frame against the pinned headless melonDS reference build (`068ef39`,
-interpreter + single-threaded `SoftRenderer`, deterministic RTC `2000-01-01 00:00:00`):
-
-- 600/600 single-cycle (`ARM9Timestamp`, `ARM7Timestamp`, `PC`), 4 MB Main RAM, and top/bottom
-  framebuffer exact matches on *New Super Mario Bros.* and *Mario Kart DS*.
-- 300/300 exact framebuffer matches on *Super Mario 64 DS* (300/300 state), *Chrono Trigger*
-  (300/300 state), *The Legend of Zelda: Phantom Hourglass* (300/300 state), and *Castlevania:
-  Dawn of Sorrow* (298/300 Main RAM, 300/300 framebuffers).
+- Verified frame-by-frame against the pinned headless melonDS reference build (`068ef39`,
+  interpreter + single-threaded `SoftRenderer`, deterministic RTC `2000-01-01 00:00:00`) for
+  cycle-exact CPU timestamps, 4 MB Main RAM hashes, and top/bottom framebuffers.
+- Every optimization pass is checked for 100% bit-exact parity across 600-frame runs, plus
+  determinism and savestate round-trip verification via `dsemu-lab steady` and
+  `forge-libretro-check`.
 
 ## Commandments not kept yet
 
@@ -47,9 +44,9 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 | | Missing |
 |---|---|
-| 3 (wrapping) | C API (`forge-c`) and WebAssembly (`apps/dsemu-wasm`) are not built yet |
-| 6 (compatibility database) | Full library sweep and publication to `dsemu-compatibility` not run yet |
-| 9 (releases) | Release packaging scripts and CI workflows not enabled yet |
+| 3 (wrapping) | C API (`forge-c`) and WebAssembly (`apps/dsemu-wasm`) not built yet |
+| 6 (compatibility database) | Library sweep and publication to `dsemu-compatibility` not run yet |
+| 9 (releases) | Android packaging and CI release workflow not enabled yet |
 
 ## Known gaps and guesses
 
@@ -58,5 +55,5 @@ and what is missing here. Take a row out when a test shows that it is kept.
   GBATEK documentation.
 - Microphone input returns centered silence (`0x800`); real audio capture is not implemented.
 - Wi-Fi (`0x04800000..0x04810000`) implements non-network register/power-state and 8 us timer
-  behavior for boot parity; wireless networking / local multiplayer is deferred.
-- DSi (TWL) extensions, Slot-2 GBA cartridges, and Slot-1 NAND-save cartridges are deferred.
+  behavior for boot parity; wireless networking is not implemented.
+- DSi (TWL) extensions, Slot-2 GBA cartridges, and Slot-1 NAND-save cartridges are not implemented.

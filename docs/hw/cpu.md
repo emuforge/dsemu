@@ -16,16 +16,23 @@ Both processors are ported from melonDS's cycle-timed interpreters (`ARM.cpp`,
 `CP15.cpp`, `ARMInterpreter*.cpp`) behind the shared [`ArmCore`] and [`ArmBus`]
 traits in `crates/dsemu-core/src/arm/`.
 
-- Each CPU maintains a 2-stage instruction prefetch pipeline (`NextInstr[0..2]`).
-  `R15` holds `PC + 8` in ARM mode and `PC + 4` in Thumb mode during execution.
+- `R15` holds `PC + 8` in ARM mode and `PC + 4` in Thumb mode during execution.
+  The instruction prefetch pipeline (`next_instr[0..2]`) is materialized lazily
+  via `fill_pipeline` on savestate capture so taken branches avoid redundant
+  code fetches while keeping exact savestate round-trips.
+- Static 4096-entry ARM and 1024-entry Thumb dispatch tables handle general
+  decoding, paired with a compact 3-bit `top3` fast path for `B`/`BL`,
+  pre-indexed `LDR`/`STR` immediate, and hot immediate ALU ops, plus contiguous
+  burst memory loops for aligned `LDM`/`STM`/`PUSH`/`POP` transfers.
 - ARM9 fetches instructions in 32-bit words (two Thumb instructions per word on
-  even halfwords) and uses its 4 KB-paged Protection Unit (`pu_priv_map` /
-  `pu_user_map`) and `mem_timings` table for waitstate calculation.
-- ARM7 fetches 16-bit Thumb or 32-bit ARM instructions directly from the 32 KB-paged
-  bus timing table and overlaps Main RAM data/code fetches per `AddCycles_CD` /
-  `AddCycles_CDI`.
-- Future JIT backends can plug in via `CpuBackend` against the same `ArmState`
-  and `ArmBus` boundaries without altering the memory map or scheduler.
+  even halfwords) and uses a unified 4 MB per-4 KB page table (`mem_timings`)
+  packing waitstates alongside active-mode Protection Unit Read/Write/Execute
+  permission bits.
+- ARM7 fetches 16-bit Thumb or 32-bit ARM instructions via fast-pathed WRAM,
+  BIOS7, and Main RAM code reads and overlaps Main RAM data/code fetches per
+  `add_cycles_cd` / `add_cycles_cdi`.
+- A single-byte `cpu_event_mask` on the bus collapses per-instruction IRQ, halt,
+  and target-reschedule checks into one cold branch.
 
 ## ARM9 CP15 and Tightly Coupled Memory (TCM)
 

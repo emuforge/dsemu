@@ -29,5 +29,4 @@ from the 4-byte game code using a sorted table ported from melonDS's
 - **Infrared cartridges (`I*` game codes such as Pokemon HG/SS, B/W, B2/W2):**
   SPI passthrough (`0x00`) to the underlying Flash chip and ID response (`0x08` -> `0xAA`).
 
-NAND save cartridges (`SaveMemType` 8 to 10) are not yet supported and are
-tracked for future work.
+NAND save cartridges (`SaveMemType` 8 to 10) are not implemented.

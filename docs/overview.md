@@ -13,7 +13,8 @@ full license breakdown and exclusions.
 
 ## What we added
 
-- Safe Rust port of the standard Nintendo DS (NTR) core with `#![forbid(unsafe_code)]`,
-  structured for future ground-up Vulkan 3D rendering and JIT backends.
-- Pure-Rust FreeBIOS image generator (no external ARM cross-assembler required).
+- 100% safe Rust (`#![forbid(unsafe_code)]`) port of the standard Nintendo DS (NTR) core,
+  with optimized single-threaded CPU, 2D, and software 3D paths.
+- Pure-Rust FreeBIOS image generator (no external ARM cross-assembler required) and
+  generated `dsemu` SPI firmware.
 - Integration with emuforge's shared app, menu, savestate, libretro, and lab stack (`forge`).

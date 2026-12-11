@@ -23,4 +23,4 @@ All vertex and polygon references use `u32` indices into boxed arrays rather tha
 - Two-layer color/depth/attribute buffers (258x194 with a 1-pixel border) for edge marking, depth fog, and edge anti-aliasing.
 - Frame-identical detection skipping re-rasterization when neither geometry/render registers nor texture VRAM changed.
 
-Because `Gpu3dRenderer` consumes only `&Gpu3d` and `&mut Vram`, a future ground-up Vulkan 3D renderer can be added as an optional backend without changing the Geometry Engine.
+`Gpu3dRenderer` consumes only `&Gpu3d` and `&mut Vram`, keeping rasterization decoupled from the Geometry Engine.
