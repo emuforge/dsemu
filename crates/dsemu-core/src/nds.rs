@@ -3,7 +3,7 @@
 //! Ported from melonDS `NDS.cpp` (`Reset`, `SetupDirectBoot`, `RunFrame`) (GPL-3.0-or-later).
 
 use crate::Settings;
-use crate::arm::{Arm7, Arm9, ArmBus, ArmCore};
+use crate::arm::{Arm7, Arm9, ArmBus, ArmCore, CpuJitBackend};
 use crate::bus::{
     Bus, CPU_STOP_DMA7, CPU_STOP_DMA9, CPU_STOP_GX_STALL, CPU_STOP_SLEEP, CPU_STOP_WAKEUP,
 };
@@ -278,23 +278,41 @@ impl Nds {
 
         self.bus.spu.set_bias(0x200);
         self.bus.set_wifi_wait_cnt(0x0030);
+        self.bus.code_epoch = self.bus.code_epoch.wrapping_add(1);
 
         Ok(())
     }
 
     /// Executes one complete video frame (typically 263 scanlines / 560,190 33 MHz cycles)
-    /// using the built-in software 2D/3D renderer. Returns the number of scanlines rendered.
+    /// using the built-in software 2D/3D renderer and interpreter. Returns the number of scanlines rendered.
     pub fn run_frame(&mut self) -> u32 {
-        self.run_frame_inner(None)
+        self.run_frame_inner(None, None)
     }
 
     /// Executes one complete video frame using a pluggable hardware graphics backend
     /// (such as `dsemu-vulkan`). Returns the number of scanlines rendered.
     pub fn run_frame_with_hw(&mut self, hw: &mut dyn HwGraphicsBackend) -> u32 {
-        self.run_frame_inner(Some(hw))
+        self.run_frame_inner(Some(hw), None)
     }
 
-    fn run_frame_inner<'a>(&mut self, mut hw: Option<&mut (dyn HwGraphicsBackend + 'a)>) -> u32 {
+    /// Executes one complete video frame with optional pluggable hardware graphics and JIT CPU backends.
+    pub fn run_frame_with_backends<'a, 'b>(
+        &mut self,
+        hw: Option<&mut (dyn HwGraphicsBackend + 'a)>,
+        jit: Option<&mut (dyn CpuJitBackend + 'b)>,
+    ) -> u32 {
+        self.run_frame_inner(hw, jit)
+    }
+
+    fn run_frame_inner<'a, 'b>(
+        &mut self,
+        mut hw: Option<&mut (dyn HwGraphicsBackend + 'a)>,
+        mut jit: Option<&mut (dyn CpuJitBackend + 'b)>,
+    ) -> u32 {
+        let jit_on = jit.is_some();
+        self.bus.jit_active = jit_on;
+        self.arm9.jit_active = jit_on;
+        self.arm7.jit_active = jit_on;
         self.bus.spu.clear_output();
         self.bus.frame_start_timestamp = self.bus.scheduler.sys_timestamp;
         self.bus.gpu.total_scanlines = 0;
@@ -351,6 +369,8 @@ impl Nds {
                         if (self.bus.cpu_stop & CPU_STOP_GX_STALL) == 0 {
                             self.bus.run_dma9(3);
                         }
+                    } else if let Some(jit_ref) = jit.as_deref_mut() {
+                        jit_ref.execute_arm9(&mut self.arm9, &mut self.bus);
                     } else {
                         self.arm9.execute(&mut self.bus);
                     }
@@ -369,6 +389,8 @@ impl Nds {
                             self.bus.run_dma7(5);
                             self.bus.run_dma7(6);
                             self.bus.run_dma7(7);
+                        } else if let Some(jit_ref) = jit.as_deref_mut() {
+                            jit_ref.execute_arm7(&mut self.arm7, &mut self.bus);
                         } else {
                             self.arm7.execute(&mut self.bus);
                         }
@@ -389,6 +411,10 @@ impl Nds {
             }
             break;
         }
+
+        self.bus.jit_active = false;
+        self.arm9.jit_active = false;
+        self.arm7.jit_active = false;
 
         self.bus.num_frames = self.bus.num_frames.wrapping_add(1);
         if self.bus.lag_frame_flag {

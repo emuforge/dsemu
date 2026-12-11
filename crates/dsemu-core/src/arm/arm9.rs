@@ -59,6 +59,22 @@ pub struct Arm9 {
     /// Unified per-4 KB page table `[code, 16N|PU_R, 32N|PU_W, 32S|PU_X]` (4 MB).
     /// Bit 7 of bytes 1, 2, 3 encodes active-mode Read, Write, and Execute permission.
     pub mem_timings: Box<[[u8; 4]; 0x10_0000]>,
+
+    /// Whether a JIT backend is currently active (enables ITCM dirty tracking).
+    pub jit_active: bool,
+    /// 1 KB dirty page bitmask for 32 KB ITCM (32 bits = 32 x 1 KB pages).
+    pub itcm_dirty: u32,
+    /// Monotonic counter bumped whenever ITCM size or PU/timing mappings change.
+    pub cp15_epoch: u64,
+    /// True when every 4 KB page of primary Main RAM (`0x0200_0000..0x0240_0000`) has uniform
+    /// read+write PU permissions and identical data access timings.
+    pub main_ram_fast_rw: bool,
+    /// Uniform Main RAM 16-bit non-sequential data timing (valid when `main_ram_fast_rw`).
+    pub main_ram_t16: u8,
+    /// Uniform Main RAM 32-bit non-sequential data timing (valid when `main_ram_fast_rw`).
+    pub main_ram_t32: u8,
+    /// Uniform Main RAM 32-bit sequential data timing (valid when `main_ram_fast_rw`).
+    pub main_ram_t32s: u8,
 }
 
 #[inline(always)]
@@ -132,7 +148,33 @@ impl Arm9 {
             pu_region: [0; 8],
             pu_use_user: false,
             mem_timings: vec![[1u8; 4]; 0x10_0000].into_boxed_slice().try_into().unwrap(),
+            jit_active: false,
+            itcm_dirty: 0,
+            cp15_epoch: 1,
+            main_ram_fast_rw: false,
+            main_ram_t16: 3,
+            main_ram_t32: 3,
+            main_ram_t32s: 1,
         }
+    }
+
+    /// Recomputes whether primary Main RAM (`0x0200_0000..0x0240_0000`) has uniform RW timings.
+    fn refresh_main_ram_fast_info(&mut self) {
+        self.cp15_epoch = self.cp15_epoch.wrapping_add(1);
+        let first = self.mem_timings[0x02000];
+        let mut uniform = (first[1] & 0x80) != 0 && (first[2] & 0x80) != 0;
+        if uniform {
+            for entry in &self.mem_timings[0x02001..0x02400] {
+                if entry[1] != first[1] || entry[2] != first[2] || entry[3] != first[3] {
+                    uniform = false;
+                    break;
+                }
+            }
+        }
+        self.main_ram_fast_rw = uniform;
+        self.main_ram_t16 = first[1] & 0x7F;
+        self.main_ram_t32 = first[2] & 0x7F;
+        self.main_ram_t32s = first[3] & 0x7F;
     }
 
     /// Resets CP15, TCMs, and PU maps.
@@ -207,6 +249,7 @@ impl Arm9 {
         } else {
             self.itcm_size = 0;
         }
+        self.cp15_epoch = self.cp15_epoch.wrapping_add(1);
     }
 
     fn pu_region_span_and_mask(&self, n: u32) -> Option<(usize, usize, u8)> {
@@ -306,6 +349,7 @@ impl Arm9 {
                 e[2] |= 0x80;
                 e[3] |= 0x80;
             }
+            self.refresh_main_ram_fast_info();
             return;
         }
         for e in self.mem_timings.iter_mut() {
@@ -325,6 +369,7 @@ impl Arm9 {
                 }
             }
         }
+        self.refresh_main_ram_fast_info();
     }
 
     /// Updates a single PU region's permission/cache maps and timing entries.
@@ -332,6 +377,7 @@ impl Arm9 {
         if let Some((start, end, mask)) = self.pu_region_span_and_mask(n) {
             self.fill_timings_range(bus, start, end, mask);
         }
+        self.refresh_main_ram_fast_info();
     }
 
     /// Recomputes all 8 PU regions (or sets default disabled-PU attributes).
@@ -345,6 +391,7 @@ impl Arm9 {
                 mask |= 0x40;
             }
             self.fill_timings_range(bus, 0, 0x10_0000, mask);
+            self.refresh_main_ram_fast_info();
             return;
         }
 
@@ -352,8 +399,11 @@ impl Arm9 {
             self.fill_timings_range(bus, 0, 0x10_0000, 0);
         }
         for n in 0..8 {
-            self.update_pu_region(bus, n);
+            if let Some((start, end, mask)) = self.pu_region_span_and_mask(n) {
+                self.fill_timings_range(bus, start, end, mask);
+            }
         }
+        self.refresh_main_ram_fast_info();
     }
 
     /// Refreshes per-4 KB page timing entries from the bus timing table.
@@ -372,6 +422,7 @@ impl Arm9 {
                 mask |= 0x40;
             }
             self.fill_timings_range(bus, s, e, mask);
+            self.refresh_main_ram_fast_info();
             return;
         }
         self.fill_timings_range(bus, s, e, 0);
@@ -384,6 +435,7 @@ impl Arm9 {
                 }
             }
         }
+        self.refresh_main_ram_fast_info();
     }
 
     /// Fetches a 32-bit instruction word and sets `state.code_cycles`.
@@ -437,9 +489,15 @@ impl Arm9 {
         self.jump_to(bus, vec, false);
     }
 
+    /// Processes pending ARM9 halt/IRQ/target events (returns `true` if halted for the slice).
     #[cold]
     #[inline(never)]
-    fn handle_events<B: ArmBus>(&mut self, bus: &mut B, ts: &mut u64, target: &mut u64) -> bool {
+    pub fn handle_events<B: ArmBus>(
+        &mut self,
+        bus: &mut B,
+        ts: &mut u64,
+        target: &mut u64,
+    ) -> bool {
         let hreq = bus.take_halt_req(0);
         if (hreq | self.state.halted) != 0 {
             if hreq != 0 {
@@ -862,6 +920,9 @@ impl ArmCore for Arm9 {
         if addr < self.itcm_size {
             self.state.data_cycles = 1;
             self.itcm[(addr as usize) & (ITCM_PHYSICAL_SIZE - 1)] = val;
+            if self.jit_active {
+                self.itcm_dirty |= 1u32 << (((addr as usize) & (ITCM_PHYSICAL_SIZE - 1)) >> 10);
+            }
             return;
         }
         if (addr & self.dtcm_mask) == self.dtcm_base {
@@ -885,6 +946,9 @@ impl ArmCore for Arm9 {
         if addr < self.itcm_size {
             self.state.data_cycles = 1;
             write_u16_pow2(&mut self.itcm, addr, val);
+            if self.jit_active {
+                self.itcm_dirty |= 1u32 << (((addr as usize) & (ITCM_PHYSICAL_SIZE - 1)) >> 10);
+            }
             return;
         }
         if (addr & self.dtcm_mask) == self.dtcm_base {
@@ -908,6 +972,9 @@ impl ArmCore for Arm9 {
         if addr < self.itcm_size {
             self.state.data_cycles = 1;
             write_u32_pow2(&mut self.itcm, addr, val);
+            if self.jit_active {
+                self.itcm_dirty |= 1u32 << (((addr as usize) & (ITCM_PHYSICAL_SIZE - 1)) >> 10);
+            }
             return;
         }
         if (addr & self.dtcm_mask) == self.dtcm_base {
@@ -925,6 +992,9 @@ impl ArmCore for Arm9 {
         if addr < self.itcm_size {
             self.state.data_cycles += 1;
             write_u32_pow2(&mut self.itcm, addr, val);
+            if self.jit_active {
+                self.itcm_dirty |= 1u32 << (((addr as usize) & (ITCM_PHYSICAL_SIZE - 1)) >> 10);
+            }
             return;
         }
         if (addr & self.dtcm_mask) == self.dtcm_base {
@@ -1045,6 +1115,10 @@ impl ArmCore for Arm9 {
                 let off = (cur as usize) & 0x003F_FFFC;
                 mram[off..off + 4].copy_from_slice(&self.state.r[reg].to_le_bytes());
                 cur = cur.wrapping_add(4);
+            }
+            if self.jit_active {
+                bus.mark_main_ram_dirty(start);
+                bus.mark_main_ram_dirty(end);
             }
             return true;
         }

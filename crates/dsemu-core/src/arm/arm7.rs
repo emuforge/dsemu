@@ -8,14 +8,16 @@ pub struct Arm7 {
     /// Core ARM registers and pipeline state.
     pub state: ArmState,
     /// Cached bus timing row `[N16, S16, N32, S32]` for `state.code_cycles`.
-    code_timings: [u8; 4],
+    pub code_timings: [u8; 4],
+    /// Whether a JIT backend is currently active (enables burst-write dirty tracking).
+    pub jit_active: bool,
 }
 
 impl Arm7 {
     /// Creates a new ARM7TDMI processor.
     #[must_use]
     pub fn new() -> Self {
-        Self { state: ArmState::new(1), code_timings: [1; 4] }
+        Self { state: ArmState::new(1), code_timings: [1; 4], jit_active: false }
     }
 
     /// Resets registers and jumps to the reset exception vector (`0x0000_0000`).
@@ -25,9 +27,15 @@ impl Arm7 {
         self.jump_to(bus, vec, false);
     }
 
+    /// Processes pending ARM7 halt/IRQ/target events (returns `true` if halted for the slice).
     #[cold]
     #[inline(never)]
-    fn handle_events<B: ArmBus>(&mut self, bus: &mut B, ts: &mut u64, target: &mut u64) -> bool {
+    pub fn handle_events<B: ArmBus>(
+        &mut self,
+        bus: &mut B,
+        ts: &mut u64,
+        target: &mut u64,
+    ) -> bool {
         let hreq = bus.take_halt_req(1);
         if (hreq | self.state.halted) != 0 {
             if hreq != 0 {
@@ -551,6 +559,10 @@ impl ArmCore for Arm7 {
                 wram[off..off + 4].copy_from_slice(&self.state.r[reg].to_le_bytes());
                 cur = cur.wrapping_add(4);
             }
+            if self.jit_active {
+                bus.mark_wram7_dirty(start);
+                bus.mark_wram7_dirty(end);
+            }
             return true;
         }
         if (start & 0xFF00_0000) == 0x0200_0000 {
@@ -566,6 +578,10 @@ impl ArmCore for Arm7 {
                 let off = (cur as usize) & 0x003F_FFFC;
                 mram[off..off + 4].copy_from_slice(&self.state.r[reg].to_le_bytes());
                 cur = cur.wrapping_add(4);
+            }
+            if self.jit_active {
+                bus.mark_main_ram_dirty(start);
+                bus.mark_main_ram_dirty(end);
             }
             return true;
         }

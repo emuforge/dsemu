@@ -647,10 +647,14 @@ pub struct Bus {
 
     /// `WRAMCNT` (`0x04000247` on ARM9, `0x04000241` on ARM7).
     pub wram_cnt: u8,
-    swram9_base: usize,
-    swram9_mask: usize,
-    swram7_base: usize,
-    swram7_mask: usize,
+    /// ARM9 Shared WRAM window base offset.
+    pub swram9_base: usize,
+    /// ARM9 Shared WRAM window address mask (`0` when unmapped).
+    pub swram9_mask: usize,
+    /// ARM7 Shared WRAM window base offset.
+    pub swram7_base: usize,
+    /// ARM7 Shared WRAM window address mask (`0` when unmapped).
+    pub swram7_mask: usize,
 
     // Dynamic waitstate rows for GBA slot (0x08..0x0B) and Wi-Fi (0x0480..0x0481).
     gba_rom_region9: u32,
@@ -708,6 +712,19 @@ pub struct Bus {
     pub halt_req: [u8; 2],
     /// Combined event bitmask per CPU: bit 0 = IRQ pending, bit 1 = halt_req, bit 2 = target lowered.
     pub cpu_event_mask: [u8; 2],
+
+    /// Whether a JIT backend is currently active (enables dirty code-page tracking).
+    pub jit_active: bool,
+    /// Monotonic counter bumped on reset, `WRAMCNT` remap, direct boot, or savestate load.
+    pub code_epoch: u64,
+    /// Summary dirty region mask: bit 0 = Main RAM, bit 1 = Shared WRAM, bit 2 = ARM7 WRAM.
+    pub code_dirty_regions: u8,
+    /// 1 KB dirty page bitmask for 4 MB Main RAM (`4096` pages = `64 x 64` bits).
+    pub code_dirty_main: Box<[u64; 64]>,
+    /// 1 KB dirty page bitmask for 32 KB Shared WRAM (`32` pages).
+    pub code_dirty_swram: u32,
+    /// 1 KB dirty page bitmask for 64 KB ARM7 WRAM (`64` pages).
+    pub code_dirty_wram7: u64,
     /// Active stop/stall bitmask (`CPU_STOP_*`).
     pub cpu_stop: u32,
 
@@ -808,6 +825,12 @@ impl Bus {
             if_reg: [0; 2],
             halt_req: [0; 2],
             cpu_event_mask: [0; 2],
+            jit_active: false,
+            code_epoch: 1,
+            code_dirty_regions: 0,
+            code_dirty_main: Box::new([0u64; 64]),
+            code_dirty_swram: 0,
+            code_dirty_wram7: 0,
             cpu_stop: 0,
             ex_mem_cnt: [0x6000; 2],
             post_flag9: 0,
@@ -845,6 +868,11 @@ impl Bus {
         self.main_ram.fill(0);
         self.shared_wram.fill(0);
         self.arm7_wram.fill(0);
+        self.code_epoch = self.code_epoch.wrapping_add(1);
+        self.code_dirty_regions = 0;
+        self.code_dirty_main.fill(0);
+        self.code_dirty_swram = 0;
+        self.code_dirty_wram7 = 0;
 
         self.wram_cnt = 0xFF;
         self.map_shared_wram(0);
@@ -978,6 +1006,7 @@ impl Bus {
             return;
         }
         self.wram_cnt = val;
+        self.code_epoch = self.code_epoch.wrapping_add(1);
         match val & 0x3 {
             0 => {
                 self.swram9_base = 0;
@@ -1053,6 +1082,37 @@ impl Bus {
         }
         if self.halt_req[1] != 0 {
             self.cpu_event_mask[1] |= 2;
+        }
+        self.code_epoch = self.code_epoch.wrapping_add(1);
+        self.code_dirty_regions = 0;
+        self.code_dirty_main.fill(0);
+        self.code_dirty_swram = 0;
+        self.code_dirty_wram7 = 0;
+    }
+
+    #[inline(always)]
+    fn note_main_ram_write(&mut self, addr: u32) {
+        if self.jit_active {
+            let page = ((addr & MAIN_RAM_MASK) >> 10) as usize;
+            self.code_dirty_main[page >> 6] |= 1u64 << (page & 63);
+            self.code_dirty_regions |= 1;
+        }
+    }
+
+    #[inline(always)]
+    fn note_swram_write(&mut self, off: usize) {
+        if self.jit_active {
+            self.code_dirty_swram |= 1u32 << ((off >> 10) & 31);
+            self.code_dirty_regions |= 2;
+        }
+    }
+
+    #[inline(always)]
+    fn note_wram7_write(&mut self, addr: u32) {
+        if self.jit_active {
+            let page = ((addr as usize) & (ARM7_WRAM_SIZE - 1)) >> 10;
+            self.code_dirty_wram7 |= 1u64 << page;
+            self.code_dirty_regions |= 4;
         }
     }
 
@@ -1664,6 +1724,11 @@ impl Bus {
             swram7_base: usize,
             swram7_mask: usize,
             vram: &'a mut crate::gpu::vram::Vram,
+            jit_active: bool,
+            code_dirty_regions: &'a mut u8,
+            code_dirty_main: &'a mut [u64; 64],
+            code_dirty_swram: &'a mut u32,
+            code_dirty_wram7: &'a mut u64,
         }
 
         impl SpuBus for BusSpuView<'_> {
@@ -1718,19 +1783,36 @@ impl Bus {
                     0x0200_0000 | 0x0280_0000 => {
                         let off = (a & MAIN_RAM_MASK) as usize;
                         self.main_ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                        if self.jit_active {
+                            let page = off >> 10;
+                            self.code_dirty_main[page >> 6] |= 1u64 << (page & 63);
+                            *self.code_dirty_regions |= 1;
+                        }
                     }
                     0x0300_0000 => {
                         if self.swram7_mask != 0 {
                             let off = self.swram7_base + ((a as usize) & self.swram7_mask);
                             self.shared_wram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                            if self.jit_active {
+                                *self.code_dirty_swram |= 1u32 << ((off >> 10) & 31);
+                                *self.code_dirty_regions |= 2;
+                            }
                         } else {
                             let off = (a as usize) & (ARM7_WRAM_SIZE - 1);
                             self.arm7_wram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                            if self.jit_active {
+                                *self.code_dirty_wram7 |= 1u64 << (off >> 10);
+                                *self.code_dirty_regions |= 4;
+                            }
                         }
                     }
                     0x0380_0000 => {
                         let off = (a as usize) & (ARM7_WRAM_SIZE - 1);
                         self.arm7_wram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                        if self.jit_active {
+                            *self.code_dirty_wram7 |= 1u64 << (off >> 10);
+                            *self.code_dirty_regions |= 4;
+                        }
                     }
                     0x0600_0000 | 0x0680_0000 => self.vram.write_arm7_32(a, val),
                     _ => {}
@@ -1745,6 +1827,11 @@ impl Bus {
             swram7_base: self.swram7_base,
             swram7_mask: self.swram7_mask,
             vram: &mut self.gpu.vram,
+            jit_active: self.jit_active,
+            code_dirty_regions: &mut self.code_dirty_regions,
+            code_dirty_main: &mut self.code_dirty_main,
+            code_dirty_swram: &mut self.code_dirty_swram,
+            code_dirty_wram7: &mut self.code_dirty_wram7,
         };
         let spu_cyc = if spu_cycles == 0 { 512 } else { spu_cycles };
         if let Some(ts) = self.spu.mix(spu_cyc, &mut view, &mut self.scheduler, now) {
@@ -3499,6 +3586,7 @@ impl Bus {
                 if self.swram9_mask != 0 {
                     let off = self.swram9_base + ((addr as usize) & self.swram9_mask);
                     self.shared_wram[off] = val;
+                    self.note_swram_write(off);
                 }
             }
             0x0400_0000 => self.arm9_io_write8(addr, val),
@@ -3515,6 +3603,7 @@ impl Bus {
                     let off = (self.swram9_base + ((addr as usize) & self.swram9_mask))
                         & (SHARED_WRAM_SIZE - 2);
                     self.shared_wram[off..off + 2].copy_from_slice(&val.to_le_bytes());
+                    self.note_swram_write(off);
                 }
             }
             0x0400_0000 => self.arm9_io_write16(addr, val),
@@ -3550,6 +3639,7 @@ impl Bus {
                     let off = (self.swram9_base + ((addr as usize) & self.swram9_mask))
                         & (SHARED_WRAM_SIZE - 4);
                     self.shared_wram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                    self.note_swram_write(off);
                 }
             }
             0x0400_0000 => self.arm9_io_write32(addr, val),
@@ -3736,8 +3826,10 @@ impl Bus {
                 if self.swram7_mask != 0 {
                     let off = self.swram7_base + ((addr as usize) & self.swram7_mask);
                     self.shared_wram[off] = val;
+                    self.note_swram_write(off);
                 } else {
                     self.arm7_wram[(addr as usize) & (ARM7_WRAM_SIZE - 1)] = val;
+                    self.note_wram7_write(addr);
                 }
             }
             0x0400_0000 => self.arm7_io_write8(addr, val, pc),
@@ -3755,8 +3847,10 @@ impl Bus {
                     let off = (self.swram7_base + ((addr as usize) & self.swram7_mask))
                         & (SHARED_WRAM_SIZE - 2);
                     self.shared_wram[off..off + 2].copy_from_slice(&val.to_le_bytes());
+                    self.note_swram_write(off);
                 } else {
                     write_u16_pow2(&mut self.arm7_wram, addr, val);
+                    self.note_wram7_write(addr);
                 }
             }
             0x0400_0000 => self.arm7_io_write16(addr, val, pc),
@@ -3786,8 +3880,10 @@ impl Bus {
                     let off = (self.swram7_base + ((addr as usize) & self.swram7_mask))
                         & (SHARED_WRAM_SIZE - 4);
                     self.shared_wram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                    self.note_swram_write(off);
                 } else {
                     write_u32_pow2(&mut self.arm7_wram, addr, val);
+                    self.note_wram7_write(addr);
                 }
             }
             0x0400_0000 => self.arm7_io_write32(addr, val, pc),
@@ -3873,6 +3969,7 @@ impl ArmBus for Bus {
     fn arm9_write8(&mut self, addr: u32, val: u8) {
         if (addr & 0xFF00_0000) == 0x0200_0000 {
             self.main_ram[(addr & MAIN_RAM_MASK) as usize] = val;
+            self.note_main_ram_write(addr);
             return;
         }
         self.arm9_write8_slow(addr, val);
@@ -3883,6 +3980,7 @@ impl ArmBus for Bus {
         addr &= !1;
         if (addr & 0xFF00_0000) == 0x0200_0000 {
             write_u16_pow2(&mut self.main_ram, addr, val);
+            self.note_main_ram_write(addr);
             return;
         }
         self.arm9_write16_slow(addr, val);
@@ -3893,6 +3991,7 @@ impl ArmBus for Bus {
         addr &= !3;
         if (addr & 0xFF00_0000) == 0x0200_0000 {
             write_u32_pow2(&mut self.main_ram, addr, val);
+            self.note_main_ram_write(addr);
             return;
         }
         self.arm9_write32_slow(addr, val);
@@ -3956,14 +4055,17 @@ impl ArmBus for Bus {
         if (addr & 0xFF00_0000) == 0x0300_0000 {
             if (addr & 0x0080_0000) != 0 || self.swram7_mask == 0 {
                 self.arm7_wram[(addr as usize) & (ARM7_WRAM_SIZE - 1)] = val;
+                self.note_wram7_write(addr);
             } else {
                 let off = self.swram7_base + ((addr as usize) & self.swram7_mask);
                 self.shared_wram[off] = val;
+                self.note_swram_write(off);
             }
             return;
         }
         if (addr & 0xFF00_0000) == 0x0200_0000 {
             self.main_ram[(addr & MAIN_RAM_MASK) as usize] = val;
+            self.note_main_ram_write(addr);
             return;
         }
         self.arm7_write8_slow(addr, val, pc);
@@ -3975,15 +4077,18 @@ impl ArmBus for Bus {
         if (addr & 0xFF00_0000) == 0x0300_0000 {
             if (addr & 0x0080_0000) != 0 || self.swram7_mask == 0 {
                 write_u16_pow2(&mut self.arm7_wram, addr, val);
+                self.note_wram7_write(addr);
             } else {
                 let off = (self.swram7_base + ((addr as usize) & self.swram7_mask))
                     & (SHARED_WRAM_SIZE - 2);
                 self.shared_wram[off..off + 2].copy_from_slice(&val.to_le_bytes());
+                self.note_swram_write(off);
             }
             return;
         }
         if (addr & 0xFF00_0000) == 0x0200_0000 {
             write_u16_pow2(&mut self.main_ram, addr, val);
+            self.note_main_ram_write(addr);
             return;
         }
         self.arm7_write16_slow(addr, val, pc);
@@ -3995,15 +4100,18 @@ impl ArmBus for Bus {
         if (addr & 0xFF00_0000) == 0x0300_0000 {
             if (addr & 0x0080_0000) != 0 || self.swram7_mask == 0 {
                 write_u32_pow2(&mut self.arm7_wram, addr, val);
+                self.note_wram7_write(addr);
             } else {
                 let off = (self.swram7_base + ((addr as usize) & self.swram7_mask))
                     & (SHARED_WRAM_SIZE - 4);
                 self.shared_wram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                self.note_swram_write(off);
             }
             return;
         }
         if (addr & 0xFF00_0000) == 0x0200_0000 {
             write_u32_pow2(&mut self.main_ram, addr, val);
+            self.note_main_ram_write(addr);
             return;
         }
         self.arm7_write32_slow(addr, val, pc);
@@ -4147,5 +4255,15 @@ impl ArmBus for Bus {
     #[inline(always)]
     fn arm7_wram_mut(&mut self) -> Option<&mut [u8; 0x1_0000]> {
         Some(&mut self.arm7_wram)
+    }
+
+    #[inline(always)]
+    fn mark_main_ram_dirty(&mut self, addr: u32) {
+        self.note_main_ram_write(addr);
+    }
+
+    #[inline(always)]
+    fn mark_wram7_dirty(&mut self, addr: u32) {
+        self.note_wram7_write(addr);
     }
 }

@@ -135,9 +135,18 @@ pub trait ArmBus {
     fn arm7_wram_mut(&mut self) -> Option<&mut [u8; 0x1_0000]> {
         None
     }
+
+    /// Marks the 1 KB Main RAM page containing `addr` as modified (for JIT code invalidation).
+    #[inline(always)]
+    fn mark_main_ram_dirty(&mut self, _addr: u32) {}
+
+    /// Marks the 1 KB ARM7 WRAM page containing `addr` as modified (for JIT code invalidation).
+    #[inline(always)]
+    fn mark_wram7_dirty(&mut self, _addr: u32) {}
 }
 
 /// Core architectural state shared by ARM946E-S and ARM7TDMI.
+#[repr(C)]
 #[derive(Clone, Debug)]
 pub struct ArmState {
     /// CPU index (`0` = ARM9, `1` = ARM7).
@@ -436,10 +445,22 @@ pub trait ArmCore {
     }
 }
 
-/// Execution backend selector (interpreter today; future JIT plugs in here).
+/// Execution backend selector for ARM9 and ARM7 CPUs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CpuBackend {
-    /// Cycle-accurate ARM9/ARM7 interpreter matching melonDS.
+    /// Cycle-accurate ARM9/ARM7 interpreter matching melonDS (standard build).
     #[default]
     Interpreter,
+    /// Optional Cranelift block recompiler (`dsemu-jit`).
+    Jit,
+}
+
+/// Pluggable JIT execution backend for ARM9 and ARM7 (implemented by `dsemu-jit`).
+pub trait CpuJitBackend {
+    /// Executes ARM9 until `bus.cpu_timestamp(0) >= bus.cpu_target(0)` or halted.
+    fn execute_arm9(&mut self, arm9: &mut Arm9, bus: &mut crate::bus::Bus);
+    /// Executes ARM7 until `bus.cpu_timestamp(1) >= bus.cpu_target(1)` or halted.
+    fn execute_arm7(&mut self, arm7: &mut Arm7, bus: &mut crate::bus::Bus);
+    /// Flushes all compiled code caches (called on reset or savestate load).
+    fn invalidate_all(&mut self);
 }
