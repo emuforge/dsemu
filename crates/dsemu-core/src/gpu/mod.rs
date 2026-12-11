@@ -790,26 +790,15 @@ impl Gpu {
 
         match layout {
             ScreenLayout::Vertical => {
-                for y in 0..SCREEN_HEIGHT {
-                    blit_row(
-                        &top[y * SCREEN_WIDTH..(y + 1) * SCREEN_WIDTH],
-                        &mut out[y * w * 4..(y * w + SCREEN_WIDTH) * 4],
-                    );
-                }
+                let screen_bytes = SCREEN_PIXELS * 4;
+                blit_row(top, &mut out[..screen_bytes]);
+                let bot_start = screen_bytes + gap * w * 4;
                 if gap > 0 {
-                    let gstart = SCREEN_HEIGHT * w * 4;
-                    let gend = (SCREEN_HEIGHT + gap) * w * 4;
-                    for chunk in out[gstart..gend].as_chunks_mut::<4>().0 {
+                    for chunk in out[screen_bytes..bot_start].as_chunks_mut::<4>().0 {
                         *chunk = [0, 0, 0, 255];
                     }
                 }
-                for y in 0..SCREEN_HEIGHT {
-                    let dy = SCREEN_HEIGHT + gap + y;
-                    blit_row(
-                        &bot[y * SCREEN_WIDTH..(y + 1) * SCREEN_WIDTH],
-                        &mut out[dy * w * 4..(dy * w + SCREEN_WIDTH) * 4],
-                    );
-                }
+                blit_row(bot, &mut out[bot_start..bot_start + screen_bytes]);
             }
             ScreenLayout::Horizontal => {
                 for y in 0..SCREEN_HEIGHT {
@@ -833,20 +822,10 @@ impl Gpu {
                 }
             }
             ScreenLayout::TopOnly => {
-                for y in 0..SCREEN_HEIGHT {
-                    blit_row(
-                        &top[y * SCREEN_WIDTH..(y + 1) * SCREEN_WIDTH],
-                        &mut out[y * w * 4..(y * w + SCREEN_WIDTH) * 4],
-                    );
-                }
+                blit_row(top, &mut out[..SCREEN_PIXELS * 4]);
             }
             ScreenLayout::BottomOnly => {
-                for y in 0..SCREEN_HEIGHT {
-                    blit_row(
-                        &bot[y * SCREEN_WIDTH..(y + 1) * SCREEN_WIDTH],
-                        &mut out[y * w * 4..(y * w + SCREEN_WIDTH) * 4],
-                    );
-                }
+                blit_row(bot, &mut out[..SCREEN_PIXELS * 4]);
             }
         }
     }

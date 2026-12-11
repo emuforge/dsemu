@@ -127,7 +127,6 @@ fn decode_buttons(held: u32) -> (u32, bool) {
 struct Game {
     nds: Nds,
     data: Vec<u8>,
-    sound: Vec<i16>,
     battery: Option<Vec<u8>>,
     layout: ScreenLayout,
     gap: u32,
@@ -144,7 +143,7 @@ impl Game {
         let battery = nds.save_data().map(<[u8]>::to_vec);
         let layout = layout_from_setting(start.get(SETTING_LAYOUT).copied().unwrap_or(0));
         let gap = gap_from_setting(start.get(SETTING_GAP).copied().unwrap_or(0));
-        Ok(Self { nds, data: game, sound: Vec::new(), battery, layout, gap })
+        Ok(Self { nds, data: game, battery, layout, gap })
     }
 }
 
@@ -181,8 +180,6 @@ impl Console for Game {
         self.nds.set_keys(key_mask);
         self.nds.set_lid_closed(lid_closed);
         self.nds.run_frame();
-        self.sound.clear();
-        self.sound.extend_from_slice(self.nds.audio_samples());
         if self.nds.save_dirty() {
             self.nds.clear_save_dirty();
             self.battery = self.nds.save_data().map(<[u8]>::to_vec);
@@ -208,7 +205,7 @@ impl Console for Game {
     }
 
     fn sound(&self) -> &[i16] {
-        &self.sound
+        self.nds.audio_samples()
     }
 
     fn sound_rate(&self) -> f64 {
