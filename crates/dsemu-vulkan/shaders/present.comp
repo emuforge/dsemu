@@ -8,10 +8,10 @@ layout(std140, binding = 0) uniform PresentUniforms {
     uint stride_u32;
     uint fxaa_enabled;
     uint num_rects;
-    uint pad0;
+    uint rotation;
     uint pad1;
     uint pad2;
-    // Up to 3 screen placements: xy = (x, y), zw = (w, h) in output pixels.
+    // Up to 3 screen placements: xy = (x, y), zw = (w, h) in unrotated output pixels.
     ivec4 rects[3];
     // Which screen each rect displays: 0 = Top, 1 = Bottom.
     uvec4 screens;
@@ -85,8 +85,24 @@ void main() {
         return;
     }
 
-    int px = int(gx);
-    int py = int(gy);
+    int px;
+    int py;
+    if (p.rotation == 1u) {
+        // 90 deg CW: unrotated W = out_h, H = out_w.
+        px = int(gy);
+        py = int(p.out_w - 1u - gx);
+    } else if (p.rotation == 2u) {
+        // 180 deg.
+        px = int(p.out_w - 1u - gx);
+        py = int(p.out_h - 1u - gy);
+    } else if (p.rotation == 3u) {
+        // 270 deg CW (90 deg CCW): unrotated W = out_h, H = out_w.
+        px = int(p.out_h - 1u - gy);
+        py = int(gx);
+    } else {
+        px = int(gx);
+        py = int(gy);
+    }
     uint out_px = 0xFF000000u; // opaque black gap / border
 
     for (uint i = 0u; i < p.num_rects; i++) {

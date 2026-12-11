@@ -7,9 +7,9 @@ use std::sync::OnceLock;
 use dsemu_core::Nds;
 #[cfg(not(target_family = "wasm"))]
 use dsemu_core::arm::CpuJitBackend;
-use dsemu_core::gpu::ScreenLayout;
 #[cfg(not(target_family = "wasm"))]
 use dsemu_core::gpu::hw::HwGraphicsBackend;
+use dsemu_core::gpu::{ScreenLayout, ScreenRotation};
 use forge_app::screen::Screen;
 #[cfg(all(unix, not(target_family = "wasm")))]
 use forge_app::screen::{SharedBuffer, SharedPicture};
@@ -27,7 +27,7 @@ const fn button(name: &'static str, pad: &'static str) -> Button {
 }
 
 /// The Nintendo DS buttons mapped onto a standard gamepad.
-static BUTTONS: [Button; 14] = [
+static BUTTONS: [Button; 15] = [
     button("a", "east"),
     button("b", "south"),
     button("x", "north"),
@@ -42,9 +42,11 @@ static BUTTONS: [Button; 14] = [
     button("right", "right"),
     button("lid", "none"),
     button("blow_mic", "l2"),
+    button("swap_screens", "r2"),
 ];
 
-/// Active-low `KEYINPUT` / `EXTKEYIN` bit indices for the first 12 buttons (Lid is 12, Blow Mic is 13).
+/// Active-low `KEYINPUT` / `EXTKEYIN` bit indices for the first 12 buttons
+/// (Lid is 12, Blow Mic is 13, Swap Screens is 14).
 const KEY_BITS: [u32; 12] = [
     1 << 0,  // A
     1 << 1,  // B
@@ -62,14 +64,17 @@ const KEY_BITS: [u32; 12] = [
 
 const LID_BUTTON_INDEX: usize = 12;
 const BLOW_MIC_BUTTON_INDEX: usize = 13;
+const SWAP_SCREENS_BUTTON_INDEX: usize = 14;
 
 const SETTING_LAYOUT: usize = 0;
-const SETTING_GAP: usize = 1;
-const SETTING_SCALE: usize = 2;
-const SETTING_AA: usize = 3;
-const SETTING_TEX_FILTER: usize = 4;
-const SETTING_GPU: usize = 5;
-const SETTING_CPU: usize = 6;
+const SETTING_ROTATION: usize = 1;
+const SETTING_SWAP_SCREENS: usize = 2;
+const SETTING_GAP: usize = 3;
+const SETTING_SCALE: usize = 4;
+const SETTING_AA: usize = 5;
+const SETTING_TEX_FILTER: usize = 6;
+const SETTING_GPU: usize = 7;
+const SETTING_CPU: usize = 8;
 
 const SCALES: [u32; 6] = [1, 2, 3, 4, 6, 8];
 
@@ -91,6 +96,15 @@ fn layout_from_setting(v: i32) -> ScreenLayout {
         4 => ScreenLayout::TopOnly,
         5 => ScreenLayout::BottomOnly,
         _ => ScreenLayout::Vertical,
+    }
+}
+
+fn rotation_from_setting(v: i32) -> ScreenRotation {
+    match v {
+        1 => ScreenRotation::Deg90,
+        2 => ScreenRotation::Deg180,
+        3 => ScreenRotation::Deg270,
+        _ => ScreenRotation::Deg0,
     }
 }
 
@@ -134,6 +148,26 @@ fn build_settings(gpu_names: &[String]) -> &'static [Setting] {
                 "Top only",
                 "Bottom only",
             ]),
+            default: 0,
+            at_reset: false,
+            on_controls: false,
+            excludes: "",
+            per_game: false,
+        },
+        Setting {
+            name: "screen_rotation",
+            label: "Screen rotation",
+            values: Values::Choice(&["0°", "90° CW", "180°", "270° CW"]),
+            default: 0,
+            at_reset: false,
+            on_controls: false,
+            excludes: "",
+            per_game: false,
+        },
+        Setting {
+            name: "swap_screens",
+            label: "Swap screens",
+            values: Values::Choice(&["Off", "On"]),
             default: 0,
             at_reset: false,
             on_controls: false,
@@ -215,9 +249,9 @@ fn build_settings(gpu_names: &[String]) -> &'static [Setting] {
 }
 
 const HELP: &str = "\
-Keys: arrows or W A S D, X (A), Z (B), V (X), C (Y), 1 (L), 2 (R), Q (Blow Mic), Enter (Start), Backspace (Select)
-Touchscreen: click and drag on the bottom screen (big or small in Hybrid layouts)
-Gamepad: D-pad or left stick, face buttons (A/B/X/Y), L1/R1 (L/R), L2 (Blow Mic), Start, Select (Lid can be bound in Controls)
+Keys: arrows or W A S D, X (A), Z (B), V (X), C (Y), 1 (L), 2 (R), Q (Blow Mic), E (Swap Screens), Enter (Start), Backspace (Select)
+Touchscreen: click and drag on the bottom screen (big or small in Hybrid layouts, rotated automatically)
+Gamepad: D-pad or left stick, face buttons (A/B/X/Y), L1/R1 (L/R), L2 (Blow Mic), R2 (Swap Screens), Start, Select (Lid can be bound in Controls)
 GPU: Automatic uses a hardware Vulkan GPU when available and falls back to the CPU software renderer.
 CPU: Automatic uses the native JIT when available and falls back to the interpreter on unsupported hosts (such as WebAssembly).";
 
@@ -257,8 +291,8 @@ pub fn core() -> Core {
 }
 
 /// Converts `forge-app` active-high button mask into DS active-low mask (`0` = pressed, `1` = released),
-/// `lid_closed`, and `blow_mic`.
-fn decode_buttons(held: u32) -> (u32, bool, bool) {
+/// `lid_closed`, `blow_mic`, and `swap_screens_pressed`.
+fn decode_buttons(held: u32) -> (u32, bool, bool, bool) {
     let mut active_low = 0x0FFF_u32;
     for (idx, &bit) in KEY_BITS.iter().enumerate() {
         if (held & (1 << idx)) != 0 {
@@ -267,7 +301,8 @@ fn decode_buttons(held: u32) -> (u32, bool, bool) {
     }
     let lid_closed = (held & (1 << LID_BUTTON_INDEX)) != 0;
     let blow_mic = (held & (1 << BLOW_MIC_BUTTON_INDEX)) != 0;
-    (active_low, lid_closed, blow_mic)
+    let swap_screens = (held & (1 << SWAP_SCREENS_BUTTON_INDEX)) != 0;
+    (active_low, lid_closed, blow_mic, swap_screens)
 }
 
 #[cfg(all(unix, not(target_family = "wasm")))]
@@ -283,6 +318,10 @@ struct Game {
     data: Vec<u8>,
     battery: Option<Vec<u8>>,
     layout: ScreenLayout,
+    rotation: ScreenRotation,
+    swap_screens_setting: bool,
+    swap_screens_hotkey: bool,
+    prev_swap_button: bool,
     gap: u32,
     render_scale: u32,
     fxaa: bool,
@@ -307,6 +346,8 @@ impl Game {
         let battery = nds.save_data().map(<[u8]>::to_vec);
 
         let layout = layout_from_setting(start.get(SETTING_LAYOUT).copied().unwrap_or(0));
+        let rotation = rotation_from_setting(start.get(SETTING_ROTATION).copied().unwrap_or(0));
+        let swap_screens_setting = start.get(SETTING_SWAP_SCREENS).copied().unwrap_or(0) != 0;
         let gap = gap_from_setting(start.get(SETTING_GAP).copied().unwrap_or(0));
         let render_scale = scale_from_setting(start.get(SETTING_SCALE).copied().unwrap_or(1));
         let fxaa = start.get(SETTING_AA).copied().unwrap_or(0) != 0;
@@ -365,6 +406,10 @@ impl Game {
             data: game,
             battery,
             layout,
+            rotation,
+            swap_screens_setting,
+            swap_screens_hotkey: false,
+            prev_swap_button: false,
             gap,
             render_scale,
             fxaa,
@@ -377,6 +422,10 @@ impl Game {
             #[cfg(all(unix, not(target_family = "wasm")))]
             sharing: SharingState::Unknown,
         })
+    }
+
+    const fn effective_swap_screens(&self) -> bool {
+        self.swap_screens_setting ^ self.swap_screens_hotkey
     }
 
     fn active_render_scale(&self) -> u32 {
@@ -441,7 +490,14 @@ impl Console for Game {
         let scale = self.active_render_scale();
         if pointer.buttons[0]
             && let Some((px, py)) = pointer.dot
-            && let Some((tx, ty)) = self.layout.map_touch_pixel_scaled(self.gap, scale, px, py)
+            && let Some((tx, ty)) = self.layout.map_touch_pixel_transformed(
+                self.gap,
+                scale,
+                self.rotation,
+                self.effective_swap_screens(),
+                px,
+                py,
+            )
         {
             self.nds.touch_screen(u16::from(tx), u16::from(ty));
         } else {
@@ -450,7 +506,11 @@ impl Console for Game {
     }
 
     fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
-        let (key_mask, lid_closed, blow_mic) = decode_buttons(input[0].buttons);
+        let (key_mask, lid_closed, blow_mic, swap_pressed) = decode_buttons(input[0].buttons);
+        if swap_pressed && !self.prev_swap_button {
+            self.swap_screens_hotkey = !self.swap_screens_hotkey;
+        }
+        self.prev_swap_button = swap_pressed;
         self.nds.set_keys(key_mask);
         self.nds.set_lid_closed(lid_closed);
         self.nds.set_mic_blow(blow_mic);
@@ -494,6 +554,7 @@ impl Console for Game {
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        let swap = self.effective_swap_screens();
         #[cfg(not(target_family = "wasm"))]
         if let Some(vk) = self.vulkan.as_mut() {
             #[cfg(unix)]
@@ -519,7 +580,8 @@ impl Console for Game {
                     self.sharing = if ok { SharingState::On } else { SharingState::Off };
                 }
                 if self.sharing == SharingState::On {
-                    match vk.present_shared(self.layout, self.gap) {
+                    match vk.present_shared_transformed(self.layout, self.gap, self.rotation, swap)
+                    {
                         Ok(shared) => {
                             let import_res = if !shared.new_buffers.is_empty() {
                                 let converted: Vec<SharedBuffer> = shared
@@ -566,20 +628,21 @@ impl Console for Game {
                 }
             }
 
-            let (w, h) = vk.output_dimensions(self.layout, self.gap);
+            let (w, h) = vk.output_dimensions_transformed(self.layout, self.gap, self.rotation);
             let into = screen.pixels(w, h);
-            vk.present_pixels(self.layout, self.gap, into).map_err(|e| e.message)?;
+            vk.present_pixels_transformed(self.layout, self.gap, self.rotation, swap, into)
+                .map_err(|e| e.message)?;
             return Ok(());
         }
 
-        let (w, h) = self.layout.dimensions(self.gap);
+        let (w, h) = self.layout.dimensions_rotated(self.gap, self.rotation);
         let into = screen.pixels(w, h);
-        self.nds.composite_rgba(self.layout, self.gap, into);
+        self.nds.composite_rgba_transformed(self.layout, self.gap, self.rotation, swap, into);
         Ok(())
     }
 
     fn square(&self) -> f64 {
-        let (w, h) = self.layout.dimensions(self.gap);
+        let (w, h) = self.layout.dimensions_rotated(self.gap, self.rotation);
         f64::from(w) / f64::from(h)
     }
 
@@ -598,6 +661,11 @@ impl Console for Game {
     fn set(&mut self, setting: usize, value: i32) {
         match setting {
             SETTING_LAYOUT => self.layout = layout_from_setting(value),
+            SETTING_ROTATION => self.rotation = rotation_from_setting(value),
+            SETTING_SWAP_SCREENS => {
+                self.swap_screens_setting = value != 0;
+                self.swap_screens_hotkey = false;
+            }
             SETTING_GAP => self.gap = gap_from_setting(value),
             SETTING_SCALE => {
                 self.render_scale = scale_from_setting(value);
@@ -684,18 +752,21 @@ mod tests {
     fn each_button_maps_to_a_distinct_ds_key_or_lid() {
         let mut seen = 0u32;
         for (at, btn) in BUTTONS.iter().enumerate().take(12) {
-            let (mask, lid, mic) = decode_buttons(1 << at);
-            assert!(!lid && !mic);
+            let (mask, lid, mic, swap) = decode_buttons(1 << at);
+            assert!(!lid && !mic && !swap);
             let cleared = 0x0FFF ^ mask;
             assert!(cleared.is_power_of_two() && (seen & cleared) == 0, "{}", btn.name);
             seen |= cleared;
         }
         assert_eq!(seen, 0x0FFF);
-        let (mask, lid, mic) = decode_buttons(1 << LID_BUTTON_INDEX);
+        let (mask, lid, mic, swap) = decode_buttons(1 << LID_BUTTON_INDEX);
         assert_eq!(mask, 0x0FFF);
-        assert!(lid && !mic);
-        let (mask, lid, mic) = decode_buttons(1 << BLOW_MIC_BUTTON_INDEX);
+        assert!(lid && !mic && !swap);
+        let (mask, lid, mic, swap) = decode_buttons(1 << BLOW_MIC_BUTTON_INDEX);
         assert_eq!(mask, 0x0FFF);
-        assert!(!lid && mic);
+        assert!(!lid && mic && !swap);
+        let (mask, lid, mic, swap) = decode_buttons(1 << SWAP_SCREENS_BUTTON_INDEX);
+        assert_eq!(mask, 0x0FFF);
+        assert!(!lid && !mic && swap);
     }
 }

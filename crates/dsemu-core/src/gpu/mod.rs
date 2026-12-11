@@ -48,6 +48,82 @@ pub enum DsScreen {
     Bottom,
 }
 
+impl DsScreen {
+    /// Returns the opposite DS screen (`Top <-> Bottom`).
+    #[must_use]
+    pub const fn swapped(self) -> Self {
+        match self {
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
+}
+
+/// Clockwise rotation applied to the composited Nintendo DS canvas (for book-style and portrait games).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScreenRotation {
+    /// Standard landscape orientation (`0°`).
+    #[default]
+    Deg0,
+    /// Rotated 90 degrees clockwise (left-handed book mode in Vertical layout).
+    Deg90,
+    /// Rotated 180 degrees (upside down).
+    Deg180,
+    /// Rotated 270 degrees clockwise / 90 degrees counter-clockwise (right-handed book mode).
+    Deg270,
+}
+
+impl ScreenRotation {
+    /// Numeric code matching `present.comp` (`0 = 0°`, `1 = 90° CW`, `2 = 180°`, `3 = 270° CW`).
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Deg0 => 0,
+            Self::Deg90 => 1,
+            Self::Deg180 => 2,
+            Self::Deg270 => 3,
+        }
+    }
+
+    /// Returns output `(width, height)` after rotating an unrotated `(w, h)` canvas.
+    #[must_use]
+    pub const fn dimensions(self, w: u32, h: u32) -> (u32, u32) {
+        match self {
+            Self::Deg0 | Self::Deg180 => (w, h),
+            Self::Deg90 | Self::Deg270 => (h, w),
+        }
+    }
+
+    /// Maps an unrotated pixel `(ux, uy)` in `[0..w) x [0..h)` into the rotated canvas.
+    #[inline]
+    #[must_use]
+    pub const fn rotate_pixel(self, w: u32, h: u32, ux: u32, uy: u32) -> (u32, u32) {
+        match self {
+            Self::Deg0 => (ux, uy),
+            Self::Deg90 => (h - 1 - uy, ux),
+            Self::Deg180 => (w - 1 - ux, h - 1 - uy),
+            Self::Deg270 => (uy, w - 1 - ux),
+        }
+    }
+
+    /// Maps a rotated pixel `(rx, ry)` back into the unrotated `[0..w) x [0..h)` canvas,
+    /// returning `None` if `(rx, ry)` lies outside the rotated output dimensions.
+    #[inline]
+    #[must_use]
+    pub const fn unrotate_pixel(self, w: u32, h: u32, rx: i32, ry: i32) -> Option<(i32, i32)> {
+        let (rw, rh) = self.dimensions(w, h);
+        if rx < 0 || ry < 0 || rx >= rw as i32 || ry >= rh as i32 {
+            return None;
+        }
+        Some(match self {
+            Self::Deg0 => (rx, ry),
+            Self::Deg90 => (ry, h as i32 - 1 - rx),
+            Self::Deg180 => (w as i32 - 1 - rx, h as i32 - 1 - ry),
+            Self::Deg270 => (w as i32 - 1 - ry, rx),
+        })
+    }
+}
+
 /// One placed DS screen rectangle inside a composited output layout (in logical base pixels).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenPlacement {
@@ -111,6 +187,13 @@ impl ScreenLayout {
         }
     }
 
+    /// Returns `(width, height)` in base logical pixels after applying `rotation`.
+    #[must_use]
+    pub const fn dimensions_rotated(self, gap: u32, rotation: ScreenRotation) -> (u32, u32) {
+        let (w, h) = self.dimensions(gap);
+        rotation.dimensions(w, h)
+    }
+
     /// Returns `(width, height)` in output pixels for `gap` and internal 3D `render_scale`.
     #[must_use]
     pub const fn dimensions_scaled(self, gap: u32, render_scale: u32) -> (u32, u32) {
@@ -119,26 +202,50 @@ impl ScreenLayout {
         (bw * mult, bh * mult)
     }
 
+    /// Returns `(width, height)` in output pixels for `gap`, `render_scale`, and `rotation`.
+    #[must_use]
+    pub const fn dimensions_scaled_rotated(
+        self,
+        gap: u32,
+        render_scale: u32,
+        rotation: ScreenRotation,
+    ) -> (u32, u32) {
+        let (w, h) = self.dimensions_scaled(gap, render_scale);
+        rotation.dimensions(w, h)
+    }
+
     /// Returns the placed screen rectangles (in base logical coordinates) for this layout and `gap`.
     #[must_use]
     pub const fn placements(self, gap: u32) -> [Option<ScreenPlacement>; 3] {
+        self.placements_swapped(gap, false)
+    }
+
+    /// Returns the placed screen rectangles, swapping `Top <-> Bottom` when `swap_screens` is true.
+    #[must_use]
+    pub const fn placements_swapped(
+        self,
+        gap: u32,
+        swap_screens: bool,
+    ) -> [Option<ScreenPlacement>; 3] {
+        let top = if swap_screens { DsScreen::Bottom } else { DsScreen::Top };
+        let bot = if swap_screens { DsScreen::Top } else { DsScreen::Bottom };
         let w = SCREEN_WIDTH as u32;
         let h = SCREEN_HEIGHT as u32;
         match self {
             Self::Vertical => [
-                Some(ScreenPlacement { screen: DsScreen::Top, x: 0, y: 0, w, h }),
-                Some(ScreenPlacement { screen: DsScreen::Bottom, x: 0, y: h + gap, w, h }),
+                Some(ScreenPlacement { screen: top, x: 0, y: 0, w, h }),
+                Some(ScreenPlacement { screen: bot, x: 0, y: h + gap, w, h }),
                 None,
             ],
             Self::Horizontal => [
-                Some(ScreenPlacement { screen: DsScreen::Top, x: 0, y: 0, w, h }),
-                Some(ScreenPlacement { screen: DsScreen::Bottom, x: w + gap, y: 0, w, h }),
+                Some(ScreenPlacement { screen: top, x: 0, y: 0, w, h }),
+                Some(ScreenPlacement { screen: bot, x: w + gap, y: 0, w, h }),
                 None,
             ],
             Self::HybridTop | Self::HybridBottom => {
                 let primary = match self {
-                    Self::HybridBottom => DsScreen::Bottom,
-                    _ => DsScreen::Top,
+                    Self::HybridBottom => bot,
+                    _ => top,
                 };
                 let small_gap = if gap > h { h } else { gap };
                 let stack_h = h * 2 + small_gap;
@@ -146,21 +253,13 @@ impl ScreenLayout {
                 let rx = w * 3 + gap;
                 [
                     Some(ScreenPlacement { screen: primary, x: 0, y: 0, w: w * 3, h: h * 3 }),
-                    Some(ScreenPlacement { screen: DsScreen::Top, x: rx, y: y0, w, h }),
-                    Some(ScreenPlacement {
-                        screen: DsScreen::Bottom,
-                        x: rx,
-                        y: y0 + h + small_gap,
-                        w,
-                        h,
-                    }),
+                    Some(ScreenPlacement { screen: top, x: rx, y: y0, w, h }),
+                    Some(ScreenPlacement { screen: bot, x: rx, y: y0 + h + small_gap, w, h }),
                 ]
             }
-            Self::TopOnly => {
-                [Some(ScreenPlacement { screen: DsScreen::Top, x: 0, y: 0, w, h }), None, None]
-            }
+            Self::TopOnly => [Some(ScreenPlacement { screen: top, x: 0, y: 0, w, h }), None, None],
             Self::BottomOnly => {
-                [Some(ScreenPlacement { screen: DsScreen::Bottom, x: 0, y: 0, w, h }), None, None]
+                [Some(ScreenPlacement { screen: bot, x: 0, y: 0, w, h }), None, None]
             }
         }
     }
@@ -184,18 +283,36 @@ impl ScreenLayout {
         px: i32,
         py: i32,
     ) -> Option<(u8, u8)> {
+        self.map_touch_pixel_transformed(gap, render_scale, ScreenRotation::Deg0, false, px, py)
+    }
+
+    /// Maps a pixel coordinate `(rx, ry)` inside a scaled, rotated, and optionally screen-swapped
+    /// composited output image (dimensions [`Self::dimensions_scaled_rotated`]) to DS bottom-screen
+    /// touch coordinates `(0..=255, 0..=191)`.
+    #[must_use]
+    pub fn map_touch_pixel_transformed(
+        self,
+        gap: u32,
+        render_scale: u32,
+        rotation: ScreenRotation,
+        swap_screens: bool,
+        rx: i32,
+        ry: i32,
+    ) -> Option<(u8, u8)> {
+        let (unrot_w, unrot_h) = self.dimensions_scaled(gap, render_scale);
+        let (px, py) = rotation.unrotate_pixel(unrot_w, unrot_h, rx, ry)?;
         let mult = self.output_scale(render_scale) as i32;
-        for placement in self.placements(gap).into_iter().flatten() {
+        for placement in self.placements_swapped(gap, swap_screens).into_iter().flatten() {
             if placement.screen != DsScreen::Bottom {
                 continue;
             }
-            let rx = placement.x as i32 * mult;
-            let ry = placement.y as i32 * mult;
+            let x0 = placement.x as i32 * mult;
+            let y0 = placement.y as i32 * mult;
             let rw = placement.w as i32 * mult;
             let rh = placement.h as i32 * mult;
-            if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
-                let tx = ((px - rx) * SCREEN_WIDTH as i32) / rw;
-                let ty = ((py - ry) * SCREEN_HEIGHT as i32) / rh;
+            if px >= x0 && px < x0 + rw && py >= y0 && py < y0 + rh {
+                let tx = ((px - x0) * SCREEN_WIDTH as i32) / rw;
+                let ty = ((py - y0) * SCREEN_HEIGHT as i32) / rh;
                 return Some((tx.clamp(0, 255) as u8, ty.clamp(0, 191) as u8));
             }
         }
@@ -1149,103 +1266,146 @@ impl Gpu {
     /// according to `layout` and `gap`. The destination buffer must have length
     /// `width * height * 4` where `(width, height) = layout.dimensions(gap)`.
     pub fn composite_rgba(&self, layout: ScreenLayout, gap: u32, out: &mut [u8]) {
-        let (w, h) = layout.dimensions(gap);
-        let w = w as usize;
-        let h = h as usize;
-        let gap = gap as usize;
-        debug_assert_eq!(out.len(), w * h * 4);
+        self.composite_rgba_transformed(layout, gap, ScreenRotation::Deg0, false, out);
+    }
+
+    /// Composites the front top and bottom framebuffers into an `RGBA8` byte slice
+    /// with optional `rotation` and `swap_screens`. The destination buffer must have length
+    /// `width * height * 4` where `(width, height) = layout.dimensions_rotated(gap, rotation)`.
+    pub fn composite_rgba_transformed(
+        &self,
+        layout: ScreenLayout,
+        gap: u32,
+        rotation: ScreenRotation,
+        swap_screens: bool,
+        out: &mut [u8],
+    ) {
+        let (unrot_w, unrot_h) = layout.dimensions(gap);
+        let (rot_w, rot_h) = rotation.dimensions(unrot_w, unrot_h);
+        debug_assert_eq!(out.len(), (rot_w as usize) * (rot_h as usize) * 4);
 
         let top = self.framebuffer_top();
         let bot = self.framebuffer_bottom();
 
-        let blit_row = |src: &[u32], dst: &mut [u8]| {
-            for (px, chunk) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
-                *chunk = px.to_le_bytes();
-            }
-        };
-
-        match layout {
-            ScreenLayout::Vertical => {
-                let screen_bytes = SCREEN_PIXELS * 4;
-                blit_row(top, &mut out[..screen_bytes]);
-                let bot_start = screen_bytes + gap * w * 4;
-                if gap > 0 {
-                    for chunk in out[screen_bytes..bot_start].as_chunks_mut::<4>().0 {
-                        *chunk = [0, 0, 0, 255];
-                    }
+        if rotation == ScreenRotation::Deg0 {
+            let (first, second) = if swap_screens { (bot, top) } else { (top, bot) };
+            let w = unrot_w as usize;
+            let gap_u = gap as usize;
+            let blit_row = |src: &[u32], dst: &mut [u8]| {
+                for (px, chunk) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+                    *chunk = px.to_le_bytes();
                 }
-                blit_row(bot, &mut out[bot_start..bot_start + screen_bytes]);
-            }
-            ScreenLayout::Horizontal => {
-                for y in 0..SCREEN_HEIGHT {
-                    let row_off = y * w * 4;
-                    blit_row(
-                        &top[y * SCREEN_WIDTH..(y + 1) * SCREEN_WIDTH],
-                        &mut out[row_off..row_off + SCREEN_WIDTH * 4],
-                    );
-                    if gap > 0 {
-                        let gstart = row_off + SCREEN_WIDTH * 4;
-                        let gend = gstart + gap * 4;
-                        for chunk in out[gstart..gend].as_chunks_mut::<4>().0 {
+            };
+            match layout {
+                ScreenLayout::Vertical => {
+                    let screen_bytes = SCREEN_PIXELS * 4;
+                    blit_row(first, &mut out[..screen_bytes]);
+                    let bot_start = screen_bytes + gap_u * w * 4;
+                    if gap_u > 0 {
+                        for chunk in out[screen_bytes..bot_start].as_chunks_mut::<4>().0 {
                             *chunk = [0, 0, 0, 255];
                         }
                     }
-                    let bstart = row_off + (SCREEN_WIDTH + gap) * 4;
-                    blit_row(
-                        &bot[y * SCREEN_WIDTH..(y + 1) * SCREEN_WIDTH],
-                        &mut out[bstart..bstart + SCREEN_WIDTH * 4],
-                    );
+                    blit_row(second, &mut out[bot_start..bot_start + screen_bytes]);
                 }
-            }
-            ScreenLayout::HybridTop | ScreenLayout::HybridBottom => {
-                // Clear background (black, opaque) for gap and right-column padding.
-                for chunk in out.as_chunks_mut::<4>().0 {
-                    *chunk = [0, 0, 0, 255];
-                }
-                for placement in layout.placements(gap as u32).into_iter().flatten() {
-                    let src = match placement.screen {
-                        DsScreen::Top => top,
-                        DsScreen::Bottom => bot,
-                    };
-                    let rx = placement.x as usize;
-                    let ry = placement.y as usize;
-                    let rw = placement.w as usize;
-                    let rh = placement.h as usize;
-                    if rw == SCREEN_WIDTH && rh == SCREEN_HEIGHT {
-                        for sy in 0..SCREEN_HEIGHT {
-                            let dst_off = ((ry + sy) * w + rx) * 4;
-                            blit_row(
-                                &src[sy * SCREEN_WIDTH..(sy + 1) * SCREEN_WIDTH],
-                                &mut out[dst_off..dst_off + SCREEN_WIDTH * 4],
-                            );
+                ScreenLayout::Horizontal => {
+                    for y in 0..SCREEN_HEIGHT {
+                        let row_off = y * w * 4;
+                        blit_row(
+                            &first[y * SCREEN_WIDTH..(y + 1) * SCREEN_WIDTH],
+                            &mut out[row_off..row_off + SCREEN_WIDTH * 4],
+                        );
+                        if gap_u > 0 {
+                            let gstart = row_off + SCREEN_WIDTH * 4;
+                            let gend = gstart + gap_u * 4;
+                            for chunk in out[gstart..gend].as_chunks_mut::<4>().0 {
+                                *chunk = [0, 0, 0, 255];
+                            }
                         }
-                    } else {
-                        // Nearest-neighbor integer scaling (3x for Hybrid primary screen).
-                        let sx_scale = rw / SCREEN_WIDTH;
-                        let sy_scale = rh / SCREEN_HEIGHT;
-                        for sy in 0..SCREEN_HEIGHT {
-                            let src_row = &src[sy * SCREEN_WIDTH..(sy + 1) * SCREEN_WIDTH];
-                            for dy in 0..sy_scale {
-                                let dst_row_off = ((ry + sy * sy_scale + dy) * w + rx) * 4;
-                                let dst_row = &mut out[dst_row_off..dst_row_off + rw * 4];
-                                for (sx, &px) in src_row.iter().enumerate() {
-                                    let bytes = px.to_le_bytes();
-                                    let x0 = sx * sx_scale * 4;
-                                    for dx in 0..sx_scale {
-                                        dst_row[x0 + dx * 4..x0 + (dx + 1) * 4]
-                                            .copy_from_slice(&bytes);
+                        let bstart = row_off + (SCREEN_WIDTH + gap_u) * 4;
+                        blit_row(
+                            &second[y * SCREEN_WIDTH..(y + 1) * SCREEN_WIDTH],
+                            &mut out[bstart..bstart + SCREEN_WIDTH * 4],
+                        );
+                    }
+                }
+                ScreenLayout::HybridTop | ScreenLayout::HybridBottom => {
+                    for chunk in out.as_chunks_mut::<4>().0 {
+                        *chunk = [0, 0, 0, 255];
+                    }
+                    for placement in
+                        layout.placements_swapped(gap, swap_screens).into_iter().flatten()
+                    {
+                        let src = match placement.screen {
+                            DsScreen::Top => top,
+                            DsScreen::Bottom => bot,
+                        };
+                        let rx = placement.x as usize;
+                        let ry = placement.y as usize;
+                        let rw = placement.w as usize;
+                        let rh = placement.h as usize;
+                        if rw == SCREEN_WIDTH && rh == SCREEN_HEIGHT {
+                            for sy in 0..SCREEN_HEIGHT {
+                                let dst_off = ((ry + sy) * w + rx) * 4;
+                                blit_row(
+                                    &src[sy * SCREEN_WIDTH..(sy + 1) * SCREEN_WIDTH],
+                                    &mut out[dst_off..dst_off + SCREEN_WIDTH * 4],
+                                );
+                            }
+                        } else {
+                            let sx_scale = rw / SCREEN_WIDTH;
+                            let sy_scale = rh / SCREEN_HEIGHT;
+                            for sy in 0..SCREEN_HEIGHT {
+                                let src_row = &src[sy * SCREEN_WIDTH..(sy + 1) * SCREEN_WIDTH];
+                                for dy in 0..sy_scale {
+                                    let dst_row_off = ((ry + sy * sy_scale + dy) * w + rx) * 4;
+                                    let dst_row = &mut out[dst_row_off..dst_row_off + rw * 4];
+                                    for (sx, &px) in src_row.iter().enumerate() {
+                                        let bytes = px.to_le_bytes();
+                                        let x0 = sx * sx_scale * 4;
+                                        for dx in 0..sx_scale {
+                                            dst_row[x0 + dx * 4..x0 + (dx + 1) * 4]
+                                                .copy_from_slice(&bytes);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+                ScreenLayout::TopOnly => {
+                    blit_row(first, &mut out[..SCREEN_PIXELS * 4]);
+                }
+                ScreenLayout::BottomOnly => {
+                    blit_row(second, &mut out[..SCREEN_PIXELS * 4]);
+                }
             }
-            ScreenLayout::TopOnly => {
-                blit_row(top, &mut out[..SCREEN_PIXELS * 4]);
-            }
-            ScreenLayout::BottomOnly => {
-                blit_row(bot, &mut out[..SCREEN_PIXELS * 4]);
+            return;
+        }
+
+        // General rotated path (zero heap allocation, exact for all layouts/gaps/swaps).
+        for chunk in out.as_chunks_mut::<4>().0 {
+            *chunk = [0, 0, 0, 255];
+        }
+        let rot_w_u = rot_w as usize;
+        for placement in layout.placements_swapped(gap, swap_screens).into_iter().flatten() {
+            let src = match placement.screen {
+                DsScreen::Top => top,
+                DsScreen::Bottom => bot,
+            };
+            let sx_scale = (placement.w as usize) / SCREEN_WIDTH;
+            let sy_scale = (placement.h as usize) / SCREEN_HEIGHT;
+            for dy in 0..placement.h {
+                let sy = (dy as usize) / sy_scale;
+                let src_row = &src[sy * SCREEN_WIDTH..(sy + 1) * SCREEN_WIDTH];
+                let uy = placement.y + dy;
+                for dx in 0..placement.w {
+                    let sx = (dx as usize) / sx_scale;
+                    let ux = placement.x + dx;
+                    let (rx, ry) = rotation.rotate_pixel(unrot_w, unrot_h, ux, uy);
+                    let dst_off = ((ry as usize) * rot_w_u + (rx as usize)) * 4;
+                    out[dst_off..dst_off + 4].copy_from_slice(&src_row[sx].to_le_bytes());
+                }
             }
         }
     }
@@ -1377,6 +1537,120 @@ mod tests {
             ScreenLayout::HybridBottom.map_touch_pixel_scaled(0, 4, 768, 576),
             Some((128, 96))
         );
+    }
+
+    #[test]
+    fn screen_rotation_and_swap_compositor_and_touch_mapping() {
+        // Vertical (256x384) rotated 90 deg CW -> 384x256 (bottom on left, top on right).
+        assert_eq!(ScreenLayout::Vertical.dimensions_rotated(0, ScreenRotation::Deg90), (384, 256));
+        // Bottom screen pixel (10, 20) in unrotated Vertical is (10, 192 + 20) = (10, 212).
+        // Under 90 deg CW: rx = 384 - 1 - 212 = 171, ry = 10.
+        assert_eq!(
+            ScreenLayout::Vertical.map_touch_pixel_transformed(
+                0,
+                1,
+                ScreenRotation::Deg90,
+                false,
+                171,
+                10,
+            ),
+            Some((10, 20))
+        );
+        // Under 270 deg CW (right-handed book mode): rx = 212, ry = 256 - 1 - 10 = 245.
+        assert_eq!(
+            ScreenLayout::Vertical.map_touch_pixel_transformed(
+                0,
+                1,
+                ScreenRotation::Deg270,
+                false,
+                212,
+                245,
+            ),
+            Some((10, 20))
+        );
+        // Under 180 deg: rx = 255 - 10 = 245, ry = 383 - 212 = 171.
+        assert_eq!(
+            ScreenLayout::Vertical.map_touch_pixel_transformed(
+                0,
+                1,
+                ScreenRotation::Deg180,
+                false,
+                245,
+                171,
+            ),
+            Some((10, 20))
+        );
+        // Swapping screens moves touch to the top rectangle in Vertical and the big screen in HybridTop.
+        assert_eq!(
+            ScreenLayout::Vertical.map_touch_pixel_transformed(
+                0,
+                1,
+                ScreenRotation::Deg0,
+                true,
+                10,
+                20,
+            ),
+            Some((10, 20))
+        );
+        assert_eq!(
+            ScreenLayout::Vertical.map_touch_pixel_transformed(
+                0,
+                1,
+                ScreenRotation::Deg0,
+                true,
+                10,
+                212,
+            ),
+            None
+        );
+        assert_eq!(
+            ScreenLayout::HybridTop.map_touch_pixel_transformed(
+                0,
+                1,
+                ScreenRotation::Deg0,
+                true,
+                384,
+                288,
+            ),
+            Some((128, 96))
+        );
+
+        // Verify software compositor pixel placement across rotations and swap.
+        let mut gpu = Gpu::new();
+        let front = gpu.back_buffer ^ 1;
+        gpu.framebuffers[front][0].fill(0xFF00_00AA); // Top = red-ish marker
+        gpu.framebuffers[front][1].fill(0xFF00_BB00); // Bottom = green-ish marker
+        gpu.framebuffers[front][0][0] = 0xFF11_2233; // Top (0, 0) unique corner
+        gpu.framebuffers[front][1][191 * SCREEN_WIDTH + 255] = 0xFF44_5566; // Bottom (255, 191)
+
+        // Vertical 90 deg CW: Top (0, 0) -> (383, 0); Bottom (255, 191) = unrot (255, 383) -> (0, 255).
+        let (rw, rh) = ScreenLayout::Vertical.dimensions_rotated(0, ScreenRotation::Deg90);
+        let mut out = vec![0u8; (rw * rh * 4) as usize];
+        gpu.composite_rgba_transformed(
+            ScreenLayout::Vertical,
+            0,
+            ScreenRotation::Deg90,
+            false,
+            &mut out,
+        );
+        let px_at = |buf: &[u8], w: u32, x: u32, y: u32| -> u32 {
+            let off = ((y * w + x) * 4) as usize;
+            u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+        };
+        assert_eq!(px_at(&out, rw, 383, 0), 0xFF11_2233);
+        assert_eq!(px_at(&out, rw, 0, 255), 0xFF44_5566);
+
+        // Vertical 0 deg swapped: Bottom is on top half (0..192), Top is on bottom half (192..384).
+        let mut out_swap = vec![0u8; (256 * 384 * 4) as usize];
+        gpu.composite_rgba_transformed(
+            ScreenLayout::Vertical,
+            0,
+            ScreenRotation::Deg0,
+            true,
+            &mut out_swap,
+        );
+        assert_eq!(px_at(&out_swap, 256, 255, 191), 0xFF44_5566);
+        assert_eq!(px_at(&out_swap, 256, 0, 192), 0xFF11_2233);
     }
 
     #[test]

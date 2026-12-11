@@ -9,7 +9,7 @@ use crate::bus::{
 };
 use crate::cart::Cartridge;
 use crate::gpu::hw::HwGraphicsBackend;
-use crate::gpu::{FRAME_CYCLES, SCREEN_PIXELS, ScreenLayout};
+use crate::gpu::{FRAME_CYCLES, SCREEN_PIXELS, ScreenLayout, ScreenRotation};
 
 /// Complete Nintendo DS (NTR) console instance.
 #[derive(Clone)]
@@ -467,6 +467,18 @@ impl Nds {
     /// Composites top and bottom screens into an `RGBA8` byte buffer.
     pub fn composite_rgba(&self, layout: ScreenLayout, gap: u32, out: &mut [u8]) {
         self.bus.gpu.composite_rgba(layout, gap, out);
+    }
+
+    /// Composites top and bottom screens into an `RGBA8` byte buffer with rotation and screen swap.
+    pub fn composite_rgba_transformed(
+        &self,
+        layout: ScreenLayout,
+        gap: u32,
+        rotation: ScreenRotation,
+        swap_screens: bool,
+        out: &mut [u8],
+    ) {
+        self.bus.gpu.composite_rgba_transformed(layout, gap, rotation, swap_screens, out);
     }
 
     /// Returns interleaved stereo 48 kHz `i16` audio samples produced during the most recent frame.

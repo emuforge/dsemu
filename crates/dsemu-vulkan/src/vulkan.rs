@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use ash::vk;
 use dsemu_core::gpu::hw::{HwFrame2d, ScanlineMeta};
 use dsemu_core::gpu::vram::Vram;
-use dsemu_core::gpu::{DsScreen, SCREEN_HEIGHT, SCREEN_PIXELS, SCREEN_WIDTH, ScreenLayout};
+use dsemu_core::gpu::{
+    DsScreen, SCREEN_HEIGHT, SCREEN_PIXELS, SCREEN_WIDTH, ScreenLayout, ScreenRotation,
+};
 
 use crate::geometry::{
     BatchKind, DrawBatch, GpuPolygon, GpuVertex, MAX_GPU_INDICES, MAX_GPU_POLYGONS,
@@ -40,6 +42,16 @@ struct CompositePush {
     capture_flags: u32,
 }
 
+/// Presentation parameters for `present.comp`.
+#[derive(Clone, Copy)]
+pub(crate) struct PresentParams {
+    pub layout: ScreenLayout,
+    pub gap: u32,
+    pub rotation: ScreenRotation,
+    pub swap_screens: bool,
+    pub fxaa: bool,
+}
+
 /// Uniform buffer for `present.comp` (`std140`, 96 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -49,7 +61,7 @@ pub(crate) struct PresentUniforms {
     pub stride_u32: u32,
     pub fxaa_enabled: u32,
     pub num_rects: u32,
-    pub pad0: u32,
+    pub rotation: u32,
     pub pad1: u32,
     pub pad2: u32,
     pub rects: [[i32; 4]; 3],
@@ -2203,19 +2215,17 @@ impl VkContext {
         Ok(())
     }
 
-    fn build_present_uniforms(
-        &self,
-        layout: ScreenLayout,
-        gap: u32,
-        fxaa: bool,
-    ) -> PresentUniforms {
+    fn build_present_uniforms(&self, params: PresentParams) -> PresentUniforms {
         let scale = self.targets.scale;
-        let (out_w, out_h) = layout.dimensions_scaled(gap, scale);
-        let mult = layout.output_scale(scale) as i32;
+        let (out_w, out_h) =
+            params.layout.dimensions_scaled_rotated(params.gap, scale, params.rotation);
+        let mult = params.layout.output_scale(scale) as i32;
         let mut rects = [[0i32; 4]; 3];
         let mut screens = [0u32; 4];
         let mut num_rects = 0usize;
-        for placement in layout.placements(gap).into_iter().flatten() {
+        for placement in
+            params.layout.placements_swapped(params.gap, params.swap_screens).into_iter().flatten()
+        {
             rects[num_rects] = [
                 placement.x as i32 * mult,
                 placement.y as i32 * mult,
@@ -2232,9 +2242,9 @@ impl VkContext {
             out_w,
             out_h,
             stride_u32: out_w,
-            fxaa_enabled: u32::from(fxaa),
+            fxaa_enabled: u32::from(params.fxaa),
             num_rects: num_rects as u32,
-            pad0: 0,
+            rotation: params.rotation.as_u32(),
             pad1: 0,
             pad2: 0,
             rects,
@@ -2245,13 +2255,11 @@ impl VkContext {
     /// Runs `present.comp` into the host-visible staging buffer and copies packed RGBA8 pixels into `out`.
     pub(crate) fn present_to_pixels(
         &mut self,
-        layout: ScreenLayout,
-        gap: u32,
-        fxaa: bool,
+        params: PresentParams,
         out: &mut [u8],
     ) -> Result<(u32, u32), Error> {
         self.wait_2d()?;
-        let uniforms = self.build_present_uniforms(layout, gap, fxaa);
+        let uniforms = self.build_present_uniforms(params);
         let byte_len = (uniforms.out_w as usize) * (uniforms.out_h as usize) * 4;
         assert_eq!(out.len(), byte_len, "present_to_pixels output buffer size mismatch");
 
@@ -2330,15 +2338,13 @@ impl VkContext {
     #[cfg(unix)]
     pub(crate) fn present_to_shared_buffer(
         &mut self,
-        layout: ScreenLayout,
-        gap: u32,
-        fxaa: bool,
+        params: PresentParams,
         target_buffer: vk::Buffer,
         wait_released: Option<vk::Semaphore>,
         signal_ready: vk::Semaphore,
     ) -> Result<(u32, u32), Error> {
         self.wait_2d()?;
-        let uniforms = self.build_present_uniforms(layout, gap, fxaa);
+        let uniforms = self.build_present_uniforms(params);
         self.bind_present_output_buffer(target_buffer);
         self.buf_present_uniforms.write_bytes(0, slice_as_bytes(std::slice::from_ref(&uniforms)));
 

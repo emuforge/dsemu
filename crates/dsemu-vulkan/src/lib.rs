@@ -22,12 +22,12 @@ use std::fmt;
 use dsemu_core::gpu::gpu3d::Gpu3d;
 use dsemu_core::gpu::hw::{HwFrame2d, HwGraphicsBackend};
 use dsemu_core::gpu::vram::Vram;
-use dsemu_core::gpu::{SCREEN_PIXELS, ScreenLayout};
+use dsemu_core::gpu::{SCREEN_PIXELS, ScreenLayout, ScreenRotation};
 
 use crate::geometry::PackedFrame3d;
 #[cfg(unix)]
 pub use crate::share::{ExportedBuffer, SharedFrame};
-use crate::vulkan::VkContext;
+use crate::vulkan::{PresentParams, VkContext};
 
 /// Error returned by Vulkan initialization or rendering operations.
 #[derive(Clone, Debug)]
@@ -217,7 +217,18 @@ impl VulkanRenderer {
     /// Returns the output dimensions `(width, height)` for `layout` and `gap` at the current scale.
     #[must_use]
     pub fn output_dimensions(&self, layout: ScreenLayout, gap: u32) -> (u32, u32) {
-        layout.dimensions_scaled(gap, self.ctx.scale())
+        self.output_dimensions_transformed(layout, gap, ScreenRotation::Deg0)
+    }
+
+    /// Returns the rotated output dimensions `(width, height)` for `layout`, `gap`, and `rotation`.
+    #[must_use]
+    pub fn output_dimensions_transformed(
+        &self,
+        layout: ScreenLayout,
+        gap: u32,
+        rotation: ScreenRotation,
+    ) -> (u32, u32) {
+        layout.dimensions_scaled_rotated(gap, self.ctx.scale(), rotation)
     }
 
     /// Renders the final composited layout into an `RGBA8` pixel buffer `out`.
@@ -227,19 +238,44 @@ impl VulkanRenderer {
         gap: u32,
         out: &mut [u8],
     ) -> Result<(u32, u32), Error> {
-        self.ctx.present_to_pixels(layout, gap, self.config.fxaa, out)
+        self.present_pixels_transformed(layout, gap, ScreenRotation::Deg0, false, out)
+    }
+
+    /// Renders the final composited layout with `rotation` and `swap_screens` into `out`.
+    pub fn present_pixels_transformed(
+        &mut self,
+        layout: ScreenLayout,
+        gap: u32,
+        rotation: ScreenRotation,
+        swap_screens: bool,
+        out: &mut [u8],
+    ) -> Result<(u32, u32), Error> {
+        let params = PresentParams { layout, gap, rotation, swap_screens, fxaa: self.config.fxaa };
+        self.ctx.present_to_pixels(params, out)
     }
 
     /// Renders the final composited layout directly into a zero-copy exported shared GPU buffer.
     #[cfg(unix)]
     pub fn present_shared(&mut self, layout: ScreenLayout, gap: u32) -> Result<SharedFrame, Error> {
-        let (out_w, out_h) = self.output_dimensions(layout, gap);
+        self.present_shared_transformed(layout, gap, ScreenRotation::Deg0, false)
+    }
+
+    /// Renders the final composited layout with `rotation` and `swap_screens` into a zero-copy
+    /// exported shared GPU buffer.
+    #[cfg(unix)]
+    pub fn present_shared_transformed(
+        &mut self,
+        layout: ScreenLayout,
+        gap: u32,
+        rotation: ScreenRotation,
+        swap_screens: bool,
+    ) -> Result<SharedFrame, Error> {
+        let (out_w, out_h) = self.output_dimensions_transformed(layout, gap, rotation);
         let needed_bytes = u64::from(out_w) * u64::from(out_h) * 4;
         let slot = self.sharing.acquire_slot(needed_bytes)?;
+        let params = PresentParams { layout, gap, rotation, swap_screens, fxaa: self.config.fxaa };
         let size = self.ctx.present_to_shared_buffer(
-            layout,
-            gap,
-            self.config.fxaa,
+            params,
             slot.buffer,
             slot.wait_sem,
             slot.signal_sem,
@@ -444,7 +480,45 @@ mod tests {
         let small_bot = (((288 + 10) * hw_w + (768 + 10)) * 4) as usize;
         assert_eq!(&hbuf[small_bot..small_bot + 4], &[251, 0, 0, 255]);
 
-        // 3. Verify live FXAA + 4x resize works cleanly.
+        // 3. Verify 90 deg CW rotation and swap screens in Vulkan present.comp.
+        let (rw, rh) =
+            vk.output_dimensions_transformed(ScreenLayout::Vertical, 0, ScreenRotation::Deg90);
+        assert_eq!((rw, rh), (768, 512));
+        let mut rbuf = vec![0u8; (rw * rh * 4) as usize];
+        vk.present_pixels_transformed(
+            ScreenLayout::Vertical,
+            0,
+            ScreenRotation::Deg90,
+            false,
+            &mut rbuf,
+        )
+        .expect("present Vertical 2x 90 deg CW");
+        // Under 90 deg CW: Bottom (red) is on the left (x=0..384), Top (blue + green triangle) on the right (x=384..768).
+        let rot_left_bot = ((256 * rw + 100) * 4) as usize;
+        assert_eq!(&rbuf[rot_left_bot..rot_left_bot + 4], &[251, 0, 0, 255]);
+        // Top-left of unrotated Top (0, 0) rotates to (767, 0) = blue.
+        let rot_top_corner = (767 * 4) as usize;
+        assert_eq!(&rbuf[rot_top_corner..rot_top_corner + 4], &[0, 0, 255, 255]);
+        // Center of unrotated Top (256, 192) rotates to (767 - 192, 256) = (575, 256) = green triangle.
+        let rot_tri_center = ((256 * rw + 575) * 4) as usize;
+        assert_eq!(&rbuf[rot_tri_center..rot_tri_center + 4], &[0, 255, 0, 255]);
+
+        // Swapped Vertical 0 deg: Bottom (red) on top half, Top (green center) on bottom half.
+        let mut sbuf = vec![0u8; (vw * vh * 4) as usize];
+        vk.present_pixels_transformed(
+            ScreenLayout::Vertical,
+            0,
+            ScreenRotation::Deg0,
+            true,
+            &mut sbuf,
+        )
+        .expect("present Vertical 2x swapped");
+        let swap_top_half = ((10 * vw + 10) * 4) as usize;
+        assert_eq!(&sbuf[swap_top_half..swap_top_half + 4], &[251, 0, 0, 255]);
+        let swap_bot_tri = (((384 + 192) * vw + 256) * 4) as usize;
+        assert_eq!(&sbuf[swap_bot_tri..swap_bot_tri + 4], &[0, 255, 0, 255]);
+
+        // 4. Verify live FXAA + 4x resize works cleanly.
         vk.set_config(VulkanConfig {
             render_scale: 4,
             tex_filter: TextureFilter::Anisotropic4x,
