@@ -2,6 +2,10 @@
 //!
 //! Ported from melonDS `GPU2D.cpp`, `GPU2D_Soft.cpp`, and `GPU_ColorOp.h` (GPL-3.0-or-later).
 
+use crate::gpu::hw::{
+    ENGINE_B_CAPTURE_BIT, INFO_FLAG_BLEND_3D, INFO_FLAG_BRIGHT_3D, INFO_MODE_2D_BLEND_3D,
+    INFO_MODE_3D_OVER_2D, INFO_MODE_NONE, INFO_MODE_OBJ_ALPHA_3D, SENTINEL_3D,
+};
 use crate::gpu::vram::{Vram, rgb15_to_18};
 
 // Sprite line attribute flags (matching `GPU2D_Soft.h`).
@@ -986,6 +990,321 @@ impl Gpu2d {
         }
 
         self.composite_scanline();
+    }
+
+    /// Renders one Engine A scanline for hardware GPU compositing, splitting the output into:
+    /// - `no3d_out`: 18-bit RGB shown wherever 3D is transparent or occluded,
+    /// - `info_out`: packed `RGB18 | mode/flags` telling the GPU compositor how to blend
+    ///   upscaled 3D between 2D layers behind and in front of BG0.
+    pub fn draw_scanline_hw(
+        &mut self,
+        line: u32,
+        vram: &mut Vram,
+        no3d_out: &mut [u32; 256],
+        info_out: &mut [u32; 256],
+    ) {
+        if !self.enabled {
+            let fill = if self.num == 0 { 0 } else { 0x003F_3F3F };
+            no3d_out.fill(fill);
+            info_out.fill(INFO_MODE_NONE);
+            self.output_line.fill(if self.num == 0 { 0xFF00_0000 } else { 0xFF3F_3F3F });
+            return;
+        }
+        if self.forced_blank != 0 {
+            no3d_out.fill(0x003F_3F3F);
+            info_out.fill(INFO_MODE_NONE);
+            self.output_line.fill(0xFF3F_3F3F);
+            return;
+        }
+
+        if self.num == 0 {
+            vram.make_engine_a_bg_coherent();
+        } else {
+            vram.make_engine_b_bg_coherent();
+        }
+
+        let backdrop = vram.palette_rgb18[if self.num != 0 { 0x200 } else { 0 }] | 0x2000_0000;
+        self.bg_obj_line[..256].fill(backdrop);
+        self.bg_obj_line[256..512].fill(0);
+
+        if (self.disp_cnt & 0xE000) != 0 {
+            self.calculate_window_mask();
+            self.window_mask_is_all_ff = false;
+        } else if !self.window_mask_is_all_ff {
+            self.window_mask.fill(0xFF);
+            self.window_mask_is_all_ff = true;
+        }
+
+        if self.obj_prio_mask != 0 {
+            self.apply_sprite_mosaic_x();
+        }
+
+        let mut saved_top = [0u32; 256];
+        let mut saved_bot = [0u32; 256];
+        let bg0_3d_drawn =
+            self.draw_bgs_with_3d_sentinel(line, vram, &mut saved_top, &mut saved_bot);
+
+        if !bg0_3d_drawn {
+            self.composite_scanline();
+            for i in 0..256 {
+                no3d_out[i] = self.output_line[i] & 0x003F_3F3F;
+            }
+            info_out.fill(INFO_MODE_NONE);
+            return;
+        }
+
+        let blend_cnt = u32::from(self.blend_cnt);
+        let effect = (blend_cnt >> 6) & 0x3;
+        let target2_is_bg0 = (blend_cnt & 0x0100) != 0;
+
+        for i in 0..256 {
+            let t = self.bg_obj_line[i];
+            let b = self.bg_obj_line[i + 256];
+            if t == SENTINEL_3D {
+                // Case 0: 0 layers above BG0. When 3D is visible, val1 = 3D, val2 = b (= saved_top[i]).
+                let pure = self.color_composite(i, saved_top[i], saved_bot[i]) & 0x003F_3F3F;
+                no3d_out[i] = pure;
+                let target2 = Self::target2_bit(b);
+                let can_blend = (blend_cnt & target2) != 0;
+                let can_bright = !can_blend
+                    && (blend_cnt & 0x01) != 0
+                    && (self.window_mask[i] & 0x20) != 0
+                    && (effect == 2 || effect == 3);
+                let mut flags = INFO_MODE_3D_OVER_2D << 24;
+                if can_blend {
+                    flags |= INFO_FLAG_BLEND_3D;
+                } else if can_bright {
+                    flags |= INFO_FLAG_BRIGHT_3D;
+                }
+                info_out[i] = (b & 0x003F_3F3F) | flags;
+            } else if b == SENTINEL_3D {
+                // Case 1: exactly 1 layer `t` above BG0. When 3D is visible, val1 = t, val2 = 3D.
+                let pure = self.color_composite(i, t, saved_top[i]) & 0x003F_3F3F;
+                no3d_out[i] = pure;
+                let flag1 = t >> 24;
+                if (flag1 & 0x80) != 0 && target2_is_bg0 {
+                    if (flag1 & 0x40) != 0 {
+                        let a = flag1 & 0x1F;
+                        info_out[i] =
+                            (t & 0x003F_3F3F) | (INFO_MODE_OBJ_ALPHA_3D << 24) | (a << 26);
+                    } else {
+                        info_out[i] = (t & 0x003F_3F3F) | (INFO_MODE_2D_BLEND_3D << 24);
+                    }
+                } else {
+                    let norm_flag1 = if (flag1 & 0x80) != 0 { 0x10 } else { flag1 };
+                    if effect == 1
+                        && target2_is_bg0
+                        && (blend_cnt & norm_flag1) != 0
+                        && (self.window_mask[i] & 0x20) != 0
+                    {
+                        info_out[i] = (t & 0x003F_3F3F) | (INFO_MODE_2D_BLEND_3D << 24);
+                    } else {
+                        // `t` does not blend with 3D; check if blocking `saved_top[i]` changes its color.
+                        let opaque_over_3d = self.color_composite(i, t, SENTINEL_3D) & 0x003F_3F3F;
+                        if opaque_over_3d == pure {
+                            info_out[i] = INFO_MODE_NONE;
+                        } else {
+                            // Encode constant color via OBJ_ALPHA with eva=16, evb=0.
+                            info_out[i] =
+                                opaque_over_3d | (INFO_MODE_OBJ_ALPHA_3D << 24) | (16u32 << 26);
+                        }
+                    }
+                }
+            } else {
+                // Case 2: >=2 layers above BG0 or BG0 window-masked out; 3D is never visible.
+                let pure = self.color_composite(i, t, b) & 0x003F_3F3F;
+                no3d_out[i] = pure;
+                info_out[i] = INFO_MODE_NONE;
+            }
+        }
+    }
+
+    /// Renders one Engine B scanline for hardware GPU compositing, returning
+    /// `Some((vram_bank, byte_offset))` and tagging un-occluded pixels with
+    /// [`ENGINE_B_CAPTURE_BIT`] when Engine B displays a 1:1 direct-color bitmap
+    /// backed cleanly by a VRAM capture bank (A..D).
+    pub fn draw_scanline_b_hw(
+        &mut self,
+        line: u32,
+        vram: &mut Vram,
+        out: &mut [u32; 256],
+    ) -> Option<(u8, u32)> {
+        // Check before draw_scanline advances affine internal reference counters.
+        let cap_bg = self.detect_engine_b_capture_bg(line, vram);
+        self.draw_scanline(line, vram, None);
+
+        if !self.enabled || self.forced_blank != 0 {
+            for i in 0..256 {
+                out[i] = self.output_line[i] & 0x003F_3F3F;
+            }
+            return None;
+        }
+
+        if let Some((bgnum, bank, offset)) = cap_bg {
+            let bg_flag = 1u32 << bgnum;
+            let blend_cnt = u32::from(self.blend_cnt);
+            let effect = (blend_cnt >> 6) & 0x3;
+            let bg_is_target1 = effect != 0 && (blend_cnt & bg_flag) != 0;
+            for i in 0..256 {
+                let mut px = self.output_line[i] & 0x003F_3F3F;
+                let top_flag = self.bg_obj_line[i] >> 24;
+                let affected = bg_is_target1 && (self.window_mask[i] & 0x20) != 0;
+                if top_flag == bg_flag && !affected {
+                    px |= ENGINE_B_CAPTURE_BIT;
+                }
+                out[i] = px;
+            }
+            Some((bank, offset))
+        } else {
+            for i in 0..256 {
+                out[i] = self.output_line[i] & 0x003F_3F3F;
+            }
+            None
+        }
+    }
+
+    fn detect_engine_b_capture_bg(&self, line: u32, vram: &Vram) -> Option<(usize, u8, u32)> {
+        if self.num != 1 || !self.enabled || self.forced_blank != 0 {
+            return None;
+        }
+        let mode = self.disp_cnt & 0x7;
+        let candidates: &[usize] = match mode {
+            3 | 4 => &[3],
+            5 => &[2, 3],
+            _ => return None,
+        };
+        for &bgnum in candidates {
+            if (self.layer_enable & (1 << bgnum)) == 0 {
+                continue;
+            }
+            let bgcnt = self.bg_cnt[bgnum];
+            // Direct-color 256x256 bitmap without horizontal mosaic.
+            if (bgcnt & 0x0084) != 0x0084 || ((bgcnt >> 14) & 3) != 1 {
+                continue;
+            }
+            if (bgcnt & (1 << 6)) != 0 && self.bg_mosaic_size[0] > 0 {
+                continue;
+            }
+            let idx = bgnum - 2;
+            if self.bg_rot_a[idx] != 0x100
+                || self.bg_rot_b[idx] != 0
+                || self.bg_rot_c[idx] != 0
+                || self.bg_rot_d[idx] != 0x100
+                || self.bg_x_ref_internal[idx] != 0
+                || self.bg_y_ref_internal[idx] != ((line as i32) << 8)
+            {
+                continue;
+            }
+            let tilemap_addr = usize::from(bgcnt & 0x1F00) << 6;
+            if let Some(bank) = vram.engine_b_bg_capture_bank(tilemap_addr, 256 * 192 * 2) {
+                return Some((bgnum, bank, (tilemap_addr & 0x1_FFFF) as u32));
+            }
+        }
+        None
+    }
+
+    fn insert_bg0_3d_sentinel(&mut self, saved_top: &mut [u32; 256], saved_bot: &mut [u32; 256]) {
+        saved_top.copy_from_slice(&self.bg_obj_line[..256]);
+        saved_bot.copy_from_slice(&self.bg_obj_line[256..512]);
+        let (top, bot) = self.bg_obj_line.split_at_mut(256);
+        if (self.disp_cnt & 0xE000) == 0 {
+            for i in 0..256 {
+                bot[i] = top[i];
+                top[i] = SENTINEL_3D;
+            }
+        } else {
+            for i in 0..256 {
+                if (self.window_mask[i] & 0x01) != 0 {
+                    bot[i] = top[i];
+                    top[i] = SENTINEL_3D;
+                }
+            }
+        }
+    }
+
+    fn draw_bgs_with_3d_sentinel(
+        &mut self,
+        line: u32,
+        vram: &Vram,
+        saved_top: &mut [u32; 256],
+        saved_bot: &mut [u32; 256],
+    ) -> bool {
+        let mode = self.disp_cnt & 0x7;
+        let mut bg0_3d_drawn = false;
+        for prio in (0u16..=3).rev() {
+            match mode {
+                0..=5 => {
+                    if (self.bg_cnt[3] & 3) == prio && (self.layer_enable & (1 << 3)) != 0 {
+                        let mos = (self.bg_cnt[3] & (1 << 6)) != 0 && self.bg_mosaic_size[0] > 0;
+                        if mode >= 3 {
+                            self.draw_bg_extended(3, mos, vram);
+                        } else if mode >= 1 {
+                            self.draw_bg_affine(3, mos, vram);
+                        } else {
+                            self.draw_bg_text(line, 3, mos, vram);
+                        }
+                    }
+                    if (self.bg_cnt[2] & 3) == prio && (self.layer_enable & (1 << 2)) != 0 {
+                        let mos = (self.bg_cnt[2] & (1 << 6)) != 0 && self.bg_mosaic_size[0] > 0;
+                        if mode == 5 {
+                            self.draw_bg_extended(2, mos, vram);
+                        } else if mode == 4 || mode == 2 {
+                            self.draw_bg_affine(2, mos, vram);
+                        } else {
+                            self.draw_bg_text(line, 2, mos, vram);
+                        }
+                    }
+                    if (self.bg_cnt[1] & 3) == prio && (self.layer_enable & (1 << 1)) != 0 {
+                        let mos = (self.bg_cnt[1] & (1 << 6)) != 0 && self.bg_mosaic_size[0] > 0;
+                        self.draw_bg_text(line, 1, mos, vram);
+                    }
+                    if (self.bg_cnt[0] & 3) == prio && (self.layer_enable & (1 << 0)) != 0 {
+                        if self.num == 0 && (self.disp_cnt & 0x8) != 0 {
+                            self.insert_bg0_3d_sentinel(saved_top, saved_bot);
+                            bg0_3d_drawn = true;
+                        } else {
+                            let mos =
+                                (self.bg_cnt[0] & (1 << 6)) != 0 && self.bg_mosaic_size[0] > 0;
+                            self.draw_bg_text(line, 0, mos, vram);
+                        }
+                    }
+                }
+                6 => {
+                    if (self.bg_cnt[2] & 3) == prio && (self.layer_enable & (1 << 2)) != 0 {
+                        let mos = (self.bg_cnt[2] & (1 << 6)) != 0 && self.bg_mosaic_size[0] > 0;
+                        self.draw_bg_large(mos, vram);
+                    }
+                    if (self.bg_cnt[0] & 3) == prio
+                        && (self.layer_enable & (1 << 0)) != 0
+                        && self.num == 0
+                        && (self.disp_cnt & 0x8) != 0
+                    {
+                        self.insert_bg0_3d_sentinel(saved_top, saved_bot);
+                        bg0_3d_drawn = true;
+                    }
+                }
+                _ => {
+                    if (self.bg_cnt[1] & 3) == prio && (self.layer_enable & (1 << 1)) != 0 {
+                        let mos = (self.bg_cnt[1] & (1 << 6)) != 0 && self.bg_mosaic_size[0] > 0;
+                        self.draw_bg_text(line, 1, mos, vram);
+                    }
+                    if (self.bg_cnt[0] & 3) == prio && (self.layer_enable & (1 << 0)) != 0 {
+                        if self.num == 0 && (self.disp_cnt & 0x8) != 0 {
+                            self.insert_bg0_3d_sentinel(saved_top, saved_bot);
+                            bg0_3d_drawn = true;
+                        } else {
+                            let mos =
+                                (self.bg_cnt[0] & (1 << 6)) != 0 && self.bg_mosaic_size[0] > 0;
+                            self.draw_bg_text(line, 0, mos, vram);
+                        }
+                    }
+                }
+            }
+            if (self.layer_enable & (1 << 4)) != 0 && (self.obj_prio_mask & (1 << prio)) != 0 {
+                self.interleave_sprites(u32::from(prio), vram);
+            }
+        }
+        bg0_3d_drawn
     }
 
     fn draw_bg_mode(&mut self, bgmode: u32, line: u32, vram: &Vram, line_3d: Option<&[u32; 256]>) {

@@ -7,11 +7,15 @@
 pub mod gpu2d;
 pub mod gpu3d;
 pub mod gpu3d_soft;
+pub mod hw;
 pub mod vram;
 
 use gpu2d::{Gpu2d, color_brightness_down, color_brightness_up};
 use gpu3d::Gpu3d;
 use gpu3d_soft::{Gpu3dRenderer, SoftRenderer3d};
+use hw::{
+    BG0_HOFS_DISABLED, HwCaptureInfo, HwFrame2d, HwGraphicsBackend, INFO_MODE_NONE, ScanlineMeta,
+};
 use vram::Vram;
 
 /// Width of each Nintendo DS LCD screen in pixels.
@@ -35,6 +39,30 @@ pub const LCD_START_SCANLINE: u32 = 1;
 /// `EventId::Lcd` sub-event: end of frame after `param = total_lines`.
 pub const LCD_FINISH_FRAME: u32 = 2;
 
+/// Which physical Nintendo DS screen a layout rectangle displays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DsScreen {
+    /// Top LCD screen (`256x192`).
+    Top,
+    /// Bottom touch LCD screen (`256x192`).
+    Bottom,
+}
+
+/// One placed DS screen rectangle inside a composited output layout (in logical base pixels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenPlacement {
+    /// Which DS screen this rectangle shows.
+    pub screen: DsScreen,
+    /// Left coordinate in logical base pixels.
+    pub x: u32,
+    /// Top coordinate in logical base pixels.
+    pub y: u32,
+    /// Width in logical base pixels.
+    pub w: u32,
+    /// Height in logical base pixels.
+    pub h: u32,
+}
+
 /// Dual-screen presentation layout for frontends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ScreenLayout {
@@ -43,6 +71,10 @@ pub enum ScreenLayout {
     Vertical,
     /// Top screen on the left, bottom screen on the right.
     Horizontal,
+    /// Large 3x top screen on the left, both small top and bottom screens stacked on the right (16:9 at gap 0).
+    HybridTop,
+    /// Large 3x bottom screen on the left, both small top and bottom screens stacked on the right (16:9 at gap 0).
+    HybridBottom,
     /// Only the top screen.
     TopOnly,
     /// Only the bottom (touch) screen.
@@ -50,32 +82,124 @@ pub enum ScreenLayout {
 }
 
 impl ScreenLayout {
-    /// Returns `(width, height)` in pixels of the composited output for `gap` pixels between screens.
+    /// Returns `(width, height)` in base logical pixels of the composited output for `gap` pixels between screens.
     #[must_use]
     pub const fn dimensions(self, gap: u32) -> (u32, u32) {
+        let w = SCREEN_WIDTH as u32;
+        let h = SCREEN_HEIGHT as u32;
         match self {
-            Self::Vertical => (SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32 * 2 + gap),
-            Self::Horizontal => (SCREEN_WIDTH as u32 * 2 + gap, SCREEN_HEIGHT as u32),
-            Self::TopOnly | Self::BottomOnly => (SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32),
+            Self::Vertical => (w, h * 2 + gap),
+            Self::Horizontal => (w * 2 + gap, h),
+            Self::HybridTop | Self::HybridBottom => (w * 4 + gap, h * 3),
+            Self::TopOnly | Self::BottomOnly => (w, h),
         }
     }
 
-    /// Maps a pixel coordinate `(px, py)` inside the composited output image to
+    /// Returns the integer multiplier mapping base logical layout coordinates to output pixel coordinates
+    /// for a given internal 3D `render_scale` (`1..=8`).
+    ///
+    /// For standard layouts this equals `render_scale` (`1:1` with each `256*S x 192*S` screen).
+    /// For Hybrid layouts (whose base large screen is already `3x` = `768x576`), this uses
+    /// `render_scale.div_ceil(3)` so `1x..3x` outputs `1024x576`, `4x..6x` outputs `2048x1152`,
+    /// and `7x..8x` outputs `3072x1728`.
+    #[must_use]
+    pub const fn output_scale(self, render_scale: u32) -> u32 {
+        let s = if render_scale == 0 { 1 } else { render_scale };
+        match self {
+            Self::HybridTop | Self::HybridBottom => s.div_ceil(3),
+            _ => s,
+        }
+    }
+
+    /// Returns `(width, height)` in output pixels for `gap` and internal 3D `render_scale`.
+    #[must_use]
+    pub const fn dimensions_scaled(self, gap: u32, render_scale: u32) -> (u32, u32) {
+        let (bw, bh) = self.dimensions(gap);
+        let mult = self.output_scale(render_scale);
+        (bw * mult, bh * mult)
+    }
+
+    /// Returns the placed screen rectangles (in base logical coordinates) for this layout and `gap`.
+    #[must_use]
+    pub const fn placements(self, gap: u32) -> [Option<ScreenPlacement>; 3] {
+        let w = SCREEN_WIDTH as u32;
+        let h = SCREEN_HEIGHT as u32;
+        match self {
+            Self::Vertical => [
+                Some(ScreenPlacement { screen: DsScreen::Top, x: 0, y: 0, w, h }),
+                Some(ScreenPlacement { screen: DsScreen::Bottom, x: 0, y: h + gap, w, h }),
+                None,
+            ],
+            Self::Horizontal => [
+                Some(ScreenPlacement { screen: DsScreen::Top, x: 0, y: 0, w, h }),
+                Some(ScreenPlacement { screen: DsScreen::Bottom, x: w + gap, y: 0, w, h }),
+                None,
+            ],
+            Self::HybridTop | Self::HybridBottom => {
+                let primary = match self {
+                    Self::HybridBottom => DsScreen::Bottom,
+                    _ => DsScreen::Top,
+                };
+                let small_gap = if gap > h { h } else { gap };
+                let stack_h = h * 2 + small_gap;
+                let y0 = (h * 3 - stack_h) / 2;
+                let rx = w * 3 + gap;
+                [
+                    Some(ScreenPlacement { screen: primary, x: 0, y: 0, w: w * 3, h: h * 3 }),
+                    Some(ScreenPlacement { screen: DsScreen::Top, x: rx, y: y0, w, h }),
+                    Some(ScreenPlacement {
+                        screen: DsScreen::Bottom,
+                        x: rx,
+                        y: y0 + h + small_gap,
+                        w,
+                        h,
+                    }),
+                ]
+            }
+            Self::TopOnly => {
+                [Some(ScreenPlacement { screen: DsScreen::Top, x: 0, y: 0, w, h }), None, None]
+            }
+            Self::BottomOnly => {
+                [Some(ScreenPlacement { screen: DsScreen::Bottom, x: 0, y: 0, w, h }), None, None]
+            }
+        }
+    }
+
+    /// Maps a pixel coordinate `(px, py)` inside a 1x composited output image to
     /// bottom-screen touch coordinates `(0..=255, 0..=191)`, or `None` if outside
-    /// the bottom screen.
+    /// any bottom-screen rectangle.
     #[must_use]
     pub fn map_touch_pixel(self, gap: u32, px: i32, py: i32) -> Option<(u8, u8)> {
-        let (bx, by) = match self {
-            Self::Vertical => (px, py - (SCREEN_HEIGHT as i32 + gap as i32)),
-            Self::Horizontal => (px - (SCREEN_WIDTH as i32 + gap as i32), py),
-            Self::TopOnly => return None,
-            Self::BottomOnly => (px, py),
-        };
-        if (0..SCREEN_WIDTH as i32).contains(&bx) && (0..SCREEN_HEIGHT as i32).contains(&by) {
-            Some((bx as u8, by as u8))
-        } else {
-            None
+        self.map_touch_pixel_scaled(gap, 1, px, py)
+    }
+
+    /// Maps a pixel coordinate `(px, py)` inside a scaled composited output image
+    /// (with dimensions [`Self::dimensions_scaled`]) to bottom-screen touch coordinates
+    /// `(0..=255, 0..=191)`, supporting both big and small bottom screens in Hybrid layouts.
+    #[must_use]
+    pub fn map_touch_pixel_scaled(
+        self,
+        gap: u32,
+        render_scale: u32,
+        px: i32,
+        py: i32,
+    ) -> Option<(u8, u8)> {
+        let mult = self.output_scale(render_scale) as i32;
+        for placement in self.placements(gap).into_iter().flatten() {
+            if placement.screen != DsScreen::Bottom {
+                continue;
+            }
+            let rx = placement.x as i32 * mult;
+            let ry = placement.y as i32 * mult;
+            let rw = placement.w as i32 * mult;
+            let rh = placement.h as i32 * mult;
+            if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                let tx = ((px - rx) * SCREEN_WIDTH as i32) / rw;
+                let ty = ((py - ry) * SCREEN_HEIGHT as i32) / rh;
+                return Some((tx.clamp(0, 255) as u8, ty.clamp(0, 191) as u8));
+            }
         }
+        None
     }
 }
 
@@ -99,7 +223,7 @@ pub struct GpuAction {
 }
 
 #[inline(always)]
-const fn expand_6bit_to_rgba(c: u32) -> u32 {
+pub(crate) const fn expand_6bit_to_rgba(c: u32) -> u32 {
     let rgb = c & 0x003F_3F3F;
     ((rgb << 2) | ((rgb >> 4) & 0x0003_0303)) | 0xFF00_0000
 }
@@ -185,6 +309,8 @@ pub struct Gpu {
     // Temporary 18-bit line scratchpad for Engine A / B before 8-bit expansion.
     scratch_a: [u32; SCREEN_WIDTH],
     scratch_b: [u32; SCREEN_WIDTH],
+    // Lazily allocated layered 2D frame packet used only when a hardware backend is active.
+    hw_frame: Option<Box<HwFrame2d>>,
 }
 
 impl Default for Gpu {
@@ -233,6 +359,7 @@ impl Gpu {
             back_buffer: 0,
             scratch_a: [0; SCREEN_WIDTH],
             scratch_b: [0; SCREEN_WIDTH],
+            hw_frame: None,
         };
         gpu.reset();
         gpu
@@ -267,6 +394,9 @@ impl Gpu {
         for pair in &mut self.framebuffers {
             pair[0].fill(0xFF00_0000);
             pair[1].fill(0xFF00_0000);
+        }
+        if let Some(hw_frame) = self.hw_frame.as_mut() {
+            hw_frame.reset();
         }
     }
 
@@ -357,16 +487,38 @@ impl Gpu {
         }
     }
 
-    /// Starts a new frame at scanline 0.
+    /// Starts a new frame at scanline 0 (software path).
     pub fn start_frame(&mut self, power_control9: u16, has_disp_fifo_dma: bool) -> GpuAction {
+        self.start_frame_with_hw(power_control9, has_disp_fifo_dma, None)
+    }
+
+    /// Starts a new frame at scanline 0, optionally driving a hardware graphics backend.
+    pub fn start_frame_with_hw<'a>(
+        &mut self,
+        power_control9: u16,
+        has_disp_fifo_dma: bool,
+        hw: Option<&mut (dyn HwGraphicsBackend + 'a)>,
+    ) -> GpuAction {
         self.screens_enabled = (power_control9 & 1) != 0;
         self.run_fifo = self.uses_display_fifo() || has_disp_fifo_dma;
         self.total_scanlines = 0;
-        self.start_scanline(0)
+        if hw.is_some() && self.hw_frame.is_none() {
+            self.hw_frame = Some(Box::new(HwFrame2d::new()));
+        }
+        self.start_scanline_with_hw(0, hw)
     }
 
-    /// Handles `LCD_START_SCANLINE` at hardware scanline `line`.
+    /// Handles `LCD_START_SCANLINE` at hardware scanline `line` (software path).
     pub fn start_scanline(&mut self, line: u32) -> GpuAction {
+        self.start_scanline_with_hw(line, None)
+    }
+
+    /// Handles `LCD_START_SCANLINE` at hardware scanline `line`, optionally using a hardware backend.
+    pub fn start_scanline_with_hw<'a>(
+        &mut self,
+        line: u32,
+        mut hw: Option<&mut (dyn HwGraphicsBackend + 'a)>,
+    ) -> GpuAction {
         let mut act = GpuAction::default();
 
         self.disp_stat[0] &= !(1 << 1);
@@ -395,6 +547,22 @@ impl Gpu {
             if (self.capture_cnt & (1 << 31)) != 0 {
                 self.capture_enable = true;
             }
+            if let Some(backend) = hw.as_deref_mut() {
+                let hw_frame = self.hw_frame.get_or_insert_with(|| Box::new(HwFrame2d::new()));
+                if self.capture_enable {
+                    hw_frame.capture = HwCaptureInfo::from_regs(
+                        self.capture_cnt,
+                        self.gpu2d_a.disp_cnt,
+                        &self.vram,
+                    );
+                    // Only read back 1x 3D pixels when Source A is used (modes 0, 2, 3).
+                    if ((self.capture_cnt >> 29) & 0x3) != 1 {
+                        backend.readback_3d_1x(&mut hw_frame.capture_3d_1x);
+                    }
+                } else {
+                    hw_frame.capture = None;
+                }
+            }
         } else if self.v_count == 192 {
             self.set_disp_stat_irq(0, 0, &mut act);
             self.set_disp_stat_irq(1, 0, &mut act);
@@ -402,7 +570,9 @@ impl Gpu {
             self.disp_fifo_read_ptr = 0;
             self.disp_fifo_write_ptr = 0;
 
-            self.rend3d.finish_rendering(&self.gpu3d);
+            if hw.is_none() {
+                self.rend3d.finish_rendering(&self.gpu3d);
+            }
 
             self.disp_stat[0] |= 1 << 0;
             self.disp_stat[1] |= 1 << 0;
@@ -443,8 +613,17 @@ impl Gpu {
         act
     }
 
-    /// Handles `LCD_START_HBLANK` at hardware scanline `line`.
+    /// Handles `LCD_START_HBLANK` at hardware scanline `line` (software path).
     pub fn start_hblank(&mut self, line: u32) -> GpuAction {
+        self.start_hblank_with_hw(line, None)
+    }
+
+    /// Handles `LCD_START_HBLANK` at hardware scanline `line`, optionally using a hardware backend.
+    pub fn start_hblank_with_hw<'a>(
+        &mut self,
+        line: u32,
+        hw: Option<&mut (dyn HwGraphicsBackend + 'a)>,
+    ) -> GpuAction {
         let mut act = GpuAction::default();
 
         self.disp_stat[0] |= 1 << 1;
@@ -456,14 +635,23 @@ impl Gpu {
 
         if self.v_count < 192 {
             if line < 192 {
-                self.draw_scanline(line as usize);
+                if hw.is_some() {
+                    self.draw_scanline_hw(line as usize);
+                } else {
+                    self.draw_scanline(line as usize);
+                }
             }
             if line < 191 {
                 self.draw_sprites(line + 1);
             }
             act.check_dma9 |= 1 << 2;
         } else if self.v_count == 215 {
-            self.rend3d.render_frame(&self.gpu3d, &mut self.vram);
+            if let Some(backend) = hw {
+                let tex_dirty = self.vram.make_texture_coherent();
+                backend.render_3d(&self.gpu3d, &self.vram, tex_dirty);
+            } else {
+                self.rend3d.render_frame(&self.gpu3d, &mut self.vram);
+            }
         } else if self.v_count == 262 {
             self.draw_sprites(0);
         }
@@ -489,9 +677,25 @@ impl Gpu {
 
     /// Handles `LCD_FINISH_FRAME`: swaps front/back framebuffers and records scanline count.
     pub fn finish_frame(&mut self, lines: u32) {
+        self.finish_frame_with_hw(lines, None);
+    }
+
+    /// Handles `LCD_FINISH_FRAME`, optionally finalizing a frame on a hardware graphics backend.
+    pub fn finish_frame_with_hw<'a>(
+        &mut self,
+        lines: u32,
+        hw: Option<&mut (dyn HwGraphicsBackend + 'a)>,
+    ) {
         self.back_buffer ^= 1;
         self.total_scanlines = lines;
-        if self.gpu3d.abort_frame {
+        if let Some(backend) = hw {
+            if let Some(hw_frame) = self.hw_frame.as_ref() {
+                backend.finish_frame(hw_frame, &self.vram);
+            }
+            if self.gpu3d.abort_frame {
+                self.gpu3d.abort_frame = false;
+            }
+        } else if self.gpu3d.abort_frame {
             self.rend3d.restart_frame();
             self.gpu3d.abort_frame = false;
         }
@@ -556,6 +760,163 @@ impl Gpu {
         } else {
             self.framebuffers[back][idx_a][dst_off..dst_off + SCREEN_WIDTH].fill(0xFF00_0000);
             self.framebuffers[back][idx_b][dst_off..dst_off + SCREEN_WIDTH].fill(0xFF00_0000);
+        }
+    }
+
+    fn draw_scanline_hw(&mut self, dst_line: usize) {
+        let vline = usize::from(self.v_count);
+        let dst_off = dst_line * SCREEN_WIDTH;
+        let hw = self.hw_frame.get_or_insert_with(|| Box::new(HwFrame2d::new()));
+
+        if vline >= 192 {
+            let fill = if self.screens_enabled { 0x003F_3F3F } else { 0 };
+            hw.engine_a_no3d[dst_off..dst_off + SCREEN_WIDTH].fill(fill);
+            hw.engine_a_3d_info[dst_off..dst_off + SCREEN_WIDTH].fill(INFO_MODE_NONE);
+            hw.engine_b[dst_off..dst_off + SCREEN_WIDTH].fill(fill);
+            hw.scanlines[dst_line] = ScanlineMeta {
+                bg0_hofs: BG0_HOFS_DISABLED,
+                blend_cnt: 0,
+                eva_evb_evy: 0,
+                master_bright_a: 0,
+                master_bright_b: 0,
+                disp_flags: u32::from(self.screens_enabled)
+                    | (u32::from(self.screen_swap) << 1)
+                    | (0xF << 8)
+                    | (0xF << 12),
+                cap_b_offset: 0,
+                reserved: 0,
+            };
+            return;
+        }
+
+        let mut no3d_line = [0u32; SCREEN_WIDTH];
+        let mut info_line = [0u32; SCREEN_WIDTH];
+        let mut eng_b_line = [0u32; SCREEN_WIDTH];
+
+        self.gpu2d_a.draw_scanline_hw(vline as u32, &mut self.vram, &mut no3d_line, &mut info_line);
+        let cap_b = self.gpu2d_b.draw_scanline_b_hw(vline as u32, &mut self.vram, &mut eng_b_line);
+
+        let disp_a = (self.gpu2d_a.disp_cnt >> 16) & 0x3;
+        let disp_b = (self.gpu2d_b.disp_cnt >> 16) & 0x1;
+
+        let mut lcdc_bank_a = 0xFu32;
+        let mut master_bright_a = 0u32;
+        let mut master_bright_b = 0u32;
+        let mut cap_bank_b = 0xFu32;
+        let mut cap_b_offset = 0u32;
+
+        if self.screens_enabled {
+            match disp_a {
+                0 => {
+                    no3d_line.fill(0x003F_3F3F);
+                    info_line.fill(INFO_MODE_NONE);
+                }
+                1 => {
+                    master_bright_a = u32::from(self.master_brightness_a);
+                }
+                2 => {
+                    let bank = ((self.gpu2d_a.disp_cnt >> 18) & 0x3) as usize;
+                    if (self.vram.map_lcdc & (1 << bank)) != 0 {
+                        lcdc_bank_a = bank as u32;
+                        let base = vline * 512;
+                        let mem = &self.vram.banks[bank];
+                        for (i, slot) in no3d_line.iter_mut().enumerate() {
+                            let off = base + i * 2;
+                            let color = u16::from_le_bytes([mem[off], mem[off + 1]]);
+                            let r = u32::from(color & 0x001F) << 1;
+                            let g = u32::from(color & 0x03E0) >> 4;
+                            let b = u32::from(color & 0x7C00) >> 9;
+                            *slot = r | (g << 8) | (b << 16);
+                        }
+                    } else {
+                        no3d_line.fill(0);
+                    }
+                    info_line.fill(INFO_MODE_NONE);
+                    master_bright_a = u32::from(self.master_brightness_a);
+                }
+                _ => {
+                    for (i, slot) in no3d_line.iter_mut().enumerate() {
+                        let color = self.disp_fifo_buffer[i];
+                        let r = u32::from(color & 0x001F) << 1;
+                        let g = u32::from(color & 0x03E0) >> 4;
+                        let b = u32::from(color & 0x7C00) >> 9;
+                        *slot = r | (g << 8) | (b << 16);
+                    }
+                    info_line.fill(INFO_MODE_NONE);
+                    master_bright_a = u32::from(self.master_brightness_a);
+                }
+            }
+
+            if disp_b == 0 {
+                eng_b_line.fill(0x003F_3F3F);
+            } else {
+                master_bright_b = u32::from(self.master_brightness_b);
+                if let Some((bank, off)) = cap_b {
+                    cap_bank_b = u32::from(bank);
+                    cap_b_offset = off;
+                }
+            }
+        } else {
+            no3d_line.fill(0);
+            info_line.fill(INFO_MODE_NONE);
+            eng_b_line.fill(0);
+        }
+
+        let bg0_hofs = if self.gpu3d.abort_frame {
+            BG0_HOFS_DISABLED
+        } else {
+            let x = i32::from(self.gpu3d.render_x_pos & 0x01FF);
+            if (x & 0x100) != 0 { x - 512 } else { x }
+        };
+
+        let meta = ScanlineMeta {
+            bg0_hofs,
+            blend_cnt: u32::from(self.gpu2d_a.blend_cnt),
+            eva_evb_evy: u32::from(self.gpu2d_a.eva)
+                | (u32::from(self.gpu2d_a.evb) << 8)
+                | (u32::from(self.gpu2d_a.evy) << 16),
+            master_bright_a,
+            master_bright_b,
+            disp_flags: u32::from(self.screens_enabled)
+                | (u32::from(self.screen_swap) << 1)
+                | (disp_a << 2)
+                | (disp_b << 4)
+                | (lcdc_bank_a << 8)
+                | (cap_bank_b << 12),
+            cap_b_offset,
+            reserved: 0,
+        };
+
+        let hw = self.hw_frame.as_mut().unwrap();
+        hw.engine_a_no3d[dst_off..dst_off + SCREEN_WIDTH].copy_from_slice(&no3d_line);
+        hw.engine_a_3d_info[dst_off..dst_off + SCREEN_WIDTH].copy_from_slice(&info_line);
+        hw.engine_b[dst_off..dst_off + SCREEN_WIDTH].copy_from_slice(&eng_b_line);
+        hw.scanlines[dst_line] = meta;
+
+        if self.capture_enable {
+            let mut line_3d = [0u32; SCREEN_WIDTH];
+            if bg0_hofs != BG0_HOFS_DISABLED {
+                let row = vline * SCREEN_WIDTH;
+                for (x, dst) in line_3d.iter_mut().enumerate() {
+                    let sx = x as i32 + bg0_hofs;
+                    if (0..SCREEN_WIDTH as i32).contains(&sx) {
+                        *dst = hw.capture_3d_1x[row + sx as usize];
+                    }
+                }
+            }
+            if (self.capture_cnt & (1 << 24)) == 0 {
+                // Capture Source A = Engine A 2D+3D: reconstruct 1x scanline for VRAM write.
+                for x in 0..SCREEN_WIDTH {
+                    let c = HwFrame2d::compose_engine_a_pixel(
+                        no3d_line[x],
+                        info_line[x],
+                        line_3d[x],
+                        &meta,
+                    );
+                    self.gpu2d_a.output_line[x] = c | 0xFF00_0000;
+                }
+            }
+            self.do_capture(vline, &line_3d);
         }
     }
 
@@ -821,6 +1182,50 @@ impl Gpu {
                     );
                 }
             }
+            ScreenLayout::HybridTop | ScreenLayout::HybridBottom => {
+                // Clear background (black, opaque) for gap and right-column padding.
+                for chunk in out.as_chunks_mut::<4>().0 {
+                    *chunk = [0, 0, 0, 255];
+                }
+                for placement in layout.placements(gap as u32).into_iter().flatten() {
+                    let src = match placement.screen {
+                        DsScreen::Top => top,
+                        DsScreen::Bottom => bot,
+                    };
+                    let rx = placement.x as usize;
+                    let ry = placement.y as usize;
+                    let rw = placement.w as usize;
+                    let rh = placement.h as usize;
+                    if rw == SCREEN_WIDTH && rh == SCREEN_HEIGHT {
+                        for sy in 0..SCREEN_HEIGHT {
+                            let dst_off = ((ry + sy) * w + rx) * 4;
+                            blit_row(
+                                &src[sy * SCREEN_WIDTH..(sy + 1) * SCREEN_WIDTH],
+                                &mut out[dst_off..dst_off + SCREEN_WIDTH * 4],
+                            );
+                        }
+                    } else {
+                        // Nearest-neighbor integer scaling (3x for Hybrid primary screen).
+                        let sx_scale = rw / SCREEN_WIDTH;
+                        let sy_scale = rh / SCREEN_HEIGHT;
+                        for sy in 0..SCREEN_HEIGHT {
+                            let src_row = &src[sy * SCREEN_WIDTH..(sy + 1) * SCREEN_WIDTH];
+                            for dy in 0..sy_scale {
+                                let dst_row_off = ((ry + sy * sy_scale + dy) * w + rx) * 4;
+                                let dst_row = &mut out[dst_row_off..dst_row_off + rw * 4];
+                                for (sx, &px) in src_row.iter().enumerate() {
+                                    let bytes = px.to_le_bytes();
+                                    let x0 = sx * sx_scale * 4;
+                                    for dx in 0..sx_scale {
+                                        dst_row[x0 + dx * 4..x0 + (dx + 1) * 4]
+                                            .copy_from_slice(&bytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             ScreenLayout::TopOnly => {
                 blit_row(top, &mut out[..SCREEN_PIXELS * 4]);
             }
@@ -941,5 +1346,192 @@ mod tests {
         assert_eq!(ScreenLayout::Horizontal.map_touch_pixel(8, 264, 191), Some((0, 191)));
         assert_eq!(ScreenLayout::TopOnly.map_touch_pixel(0, 10, 10), None);
         assert_eq!(ScreenLayout::BottomOnly.map_touch_pixel(0, 12, 34), Some((12, 34)));
+
+        // Hybrid layouts are 1024x576 (exact 16:9) at gap 0.
+        assert_eq!(ScreenLayout::HybridTop.dimensions(0), (1024, 576));
+        assert_eq!(ScreenLayout::HybridBottom.dimensions(0), (1024, 576));
+        assert_eq!(ScreenLayout::HybridTop.dimensions_scaled(0, 4), (2048, 1152));
+        // HybridTop: large screen is Top (no touch), right-bottom small screen starts at (768, 96+192=288).
+        assert_eq!(ScreenLayout::HybridTop.map_touch_pixel(0, 100, 100), None);
+        assert_eq!(ScreenLayout::HybridTop.map_touch_pixel(0, 768 + 10, 288 + 20), Some((10, 20)));
+        // HybridBottom: BOTH large bottom screen (0..768, 0..576) AND small bottom screen map touch.
+        assert_eq!(ScreenLayout::HybridBottom.map_touch_pixel(0, 384, 288), Some((128, 96)));
+        assert_eq!(ScreenLayout::HybridBottom.map_touch_pixel(0, 768 + 5, 288 + 7), Some((5, 7)));
+        // Scaled HybridBottom at 4x (output_scale = 2, large screen = 1536x1152).
+        assert_eq!(
+            ScreenLayout::HybridBottom.map_touch_pixel_scaled(0, 4, 768, 576),
+            Some((128, 96))
+        );
+    }
+
+    #[test]
+    fn hw_layered_compositor_matches_software_renderer_bit_for_bit() {
+        /// Mock hardware backend that runs `SoftRenderer3d` for 3D and composites with `HwFrame2d`.
+        struct MockHwBackend {
+            soft: SoftRenderer3d,
+            buf_3d: Box<[u32; SCREEN_PIXELS]>,
+            last_top: Box<[u32; SCREEN_PIXELS]>,
+            last_bot: Box<[u32; SCREEN_PIXELS]>,
+        }
+
+        impl MockHwBackend {
+            fn new() -> Self {
+                Self {
+                    soft: SoftRenderer3d::new(),
+                    buf_3d: vec![0u32; SCREEN_PIXELS].into_boxed_slice().try_into().unwrap(),
+                    last_top: vec![0u32; SCREEN_PIXELS].into_boxed_slice().try_into().unwrap(),
+                    last_bot: vec![0u32; SCREEN_PIXELS].into_boxed_slice().try_into().unwrap(),
+                }
+            }
+        }
+
+        impl HwGraphicsBackend for MockHwBackend {
+            fn reset(&mut self) {
+                self.soft.reset();
+                self.buf_3d.fill(0);
+            }
+
+            fn render_3d(&mut self, gpu3d: &Gpu3d, vram: &Vram, _tex_vram_dirty: bool) {
+                let mut vram_copy = vram.clone();
+                self.soft.render_frame(gpu3d, &mut vram_copy);
+                let mut g = gpu3d.clone();
+                g.render_x_pos = 0;
+                g.abort_frame = false;
+                for y in 0..SCREEN_HEIGHT {
+                    let line = self.soft.get_line(&g, y);
+                    self.buf_3d[y * SCREEN_WIDTH..(y + 1) * SCREEN_WIDTH].copy_from_slice(line);
+                }
+            }
+
+            fn readback_3d_1x(&mut self, out: &mut [u32; SCREEN_PIXELS]) {
+                out.copy_from_slice(&self.buf_3d[..]);
+            }
+
+            fn finish_frame(&mut self, frame_2d: &HwFrame2d, _vram: &Vram) {
+                let (top, bot) = frame_2d.compose_reference(&self.buf_3d);
+                self.last_top = top;
+                self.last_bot = bot;
+            }
+        }
+
+        fn configure_scene(gpu: &mut Gpu, bldcnt: u16, hofs: u16, master_bright: u16) {
+            gpu.set_power_cnt((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 9) | (1 << 15));
+            // Map VRAM Bank A to Engine A BG slot 0, Bank B to LCDC (capture target).
+            gpu.vram.map_vram_ab(0, 0x81);
+            gpu.vram.map_vram_ab(1, 0x80);
+            // Palette: backdrop=red, color 1=yellow, color 2=cyan.
+            gpu.vram.write_palette16(0, 0x001F);
+            gpu.vram.write_palette16(2, 0x03FF);
+            gpu.vram.write_palette16(4, 0x7FE0);
+            // Tile 1 = solid color 1, Tile 2 = solid color 2 (4bpp, 32 bytes per tile).
+            for i in 0..16u32 {
+                gpu.vram.write_abg16(32 + i * 2, 0x1111);
+                gpu.vram.write_abg16(64 + i * 2, 0x2222);
+            }
+            // BG1 screenbase 1 (0x800): half-screen tile 1; BG2 screenbase 2 (0x1000): stripes tile 2.
+            for ty in 0..24u32 {
+                for tx in 0..32u32 {
+                    let tile1 = if tx < 20 { 1u16 } else { 0u16 };
+                    gpu.vram.write_abg16(0x800 + (ty * 32 + tx) * 2, tile1);
+                    let tile2 = if (tx & 3) == 1 { 2u16 } else { 0u16 };
+                    gpu.vram.write_abg16(0x1000 + (ty * 32 + tx) * 2, tile2);
+                }
+            }
+
+            // Engine A: mode 0, BG0 3D (bit 3), BG0+BG1+BG2 enabled, WIN0 enabled, regular display.
+            gpu.write_engine_a_32(
+                0x0400_0000,
+                (1 << 3) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 13) | (1 << 16),
+            );
+            // Priorities: BG2=0 (in front of 3D), BG0=1 (3D), BG1=2 (behind 3D).
+            gpu.write_engine_a_16(0x0400_0008, 1); // BG0CNT prio 1
+            gpu.write_engine_a_16(0x0400_000A, 2 | (1 << 8)); // BG1CNT prio 2, screen 1
+            gpu.write_engine_a_16(0x0400_000C, 2 << 8); // BG2CNT prio 0, screen 2
+            // WIN0 covers x=16..240, y=16..176 with all layers + effects enabled; WINOUT disables BG0.
+            gpu.write_engine_a_16(0x0400_0040, (16 << 8) | 240);
+            gpu.write_engine_a_16(0x0400_0044, (16 << 8) | 176);
+            gpu.write_engine_a_16(0x0400_0048, 0x3F); // WININ: all enabled
+            gpu.write_engine_a_16(0x0400_004A, 0x3E); // WINOUT: BG0 masked out
+            // Blend controls and BG0HOFS.
+            gpu.write_engine_a_16(0x0400_0050, bldcnt);
+            gpu.write_engine_a_16(0x0400_0052, 10 | (6 << 8)); // EVA=10, EVB=6
+            gpu.write_engine_a_16(0x0400_0054, 7); // EVY=7
+            gpu.write_engine_a_16(0x0400_0010, hofs);
+            gpu.master_brightness_a = master_bright;
+            // Capture Engine A 2D+3D into Bank B (dstbank=1, 256x192, mode=0).
+            gpu.capture_cnt = (1 << 31) | (1 << 16) | (3 << 20);
+
+            // 3D: clear color alpha=0 (transparent background), translucent triangle alpha=16.
+            gpu.gpu3d.write32(0x0400_0350, 0);
+            gpu.gpu3d.write32(0x0400_0354, 0x7FFF);
+            gpu.gpu3d.write32(0x0400_0580, (255 << 16) | (191 << 24));
+            gpu.gpu3d.write32(0x0400_0440, 0);
+            gpu.gpu3d.write32(0x0400_0454, 0);
+            gpu.gpu3d.write32(0x0400_0440, 1);
+            gpu.gpu3d.write32(0x0400_0454, 0);
+            gpu.gpu3d.write32(0x0400_04A4, (3 << 6) | (16 << 16));
+            gpu.gpu3d.write32(0x0400_0500, 0);
+            gpu.gpu3d.write32(0x0400_0480, 31 << 5); // green
+            gpu.gpu3d.write32(
+                0x0400_048C,
+                ((-0x0C00i16 as u16) as u32) | (((-0x0C00i16 as u16) as u32) << 16),
+            );
+            gpu.gpu3d.write32(0x0400_048C, 0);
+            gpu.gpu3d.write32(0x0400_048C, 0x0C00u32 | (((-0x0C00i16 as u16) as u32) << 16));
+            gpu.gpu3d.write32(0x0400_048C, 0);
+            gpu.gpu3d.write32(0x0400_048C, 0x0C00u32 << 16);
+            gpu.gpu3d.write32(0x0400_048C, 0);
+            gpu.gpu3d.write32(0x0400_0504, 0);
+            gpu.gpu3d.write32(0x0400_0540, 0);
+            let _ = gpu.gpu3d.run(10_000);
+        }
+
+        // Test multiple BLDCNT / BG0HOFS / MASTER_BRIGHT combinations, including the
+        // tricky case where BG2 blends with BG1 behind 3D but NOT with 3D itself.
+        let cases: &[(u16, u16, u16)] = &[
+            (0x3F01, 0, 0),             // 3D blends over BG1+backdrop
+            (0x0144, 12, 0),            // BG2 blends over 3D + positive BG0HOFS
+            (0x0244, 512 - 16, 0x4005), // BG2 blends with BG1 (NOT 3D!) + negative BG0HOFS + bright up
+            (0x00C1, 0, 0x8006),        // 3D brightness down + MASTER_BRIGHT down
+        ];
+
+        for &(bldcnt, hofs, mb) in cases {
+            let mut gpu_soft = Gpu::new();
+            let mut gpu_hw = Gpu::new();
+            let mut mock = MockHwBackend::new();
+            configure_scene(&mut gpu_soft, bldcnt, hofs, mb);
+            configure_scene(&mut gpu_hw, bldcnt, hofs, mb);
+
+            for _ in 0..2 {
+                let _ = gpu_soft.start_frame(1, false);
+                let _ = gpu_hw.start_frame_with_hw(1, false, Some(&mut mock));
+                for line in 0..263u32 {
+                    let _ = gpu_soft.start_hblank(line);
+                    let _ = gpu_hw.start_hblank_with_hw(line, Some(&mut mock));
+                    if line < 262 {
+                        let _ = gpu_soft.start_scanline(line + 1);
+                        let _ = gpu_hw.start_scanline_with_hw(line + 1, Some(&mut mock));
+                    }
+                }
+                gpu_soft.finish_frame(263);
+                gpu_hw.finish_frame_with_hw(263, Some(&mut mock));
+            }
+
+            assert_eq!(
+                &gpu_soft.framebuffer_top()[..],
+                &mock.last_top[..],
+                "top screen mismatch for bldcnt={bldcnt:#06x} hofs={hofs} mb={mb:#06x}"
+            );
+            assert_eq!(
+                &gpu_soft.framebuffer_bottom()[..],
+                &mock.last_bot[..],
+                "bottom screen mismatch for bldcnt={bldcnt:#06x} hofs={hofs} mb={mb:#06x}"
+            );
+            assert_eq!(
+                &gpu_soft.vram.banks[1][..256 * 192 * 2],
+                &gpu_hw.vram.banks[1][..256 * 192 * 2],
+                "DISPCAPCNT VRAM Bank B mismatch for bldcnt={bldcnt:#06x} hofs={hofs}"
+            );
+        }
     }
 }

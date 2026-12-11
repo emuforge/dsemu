@@ -62,6 +62,9 @@ pub struct Vram {
 
     /// Bitmask of banks mapped to LCDC (`0x06800000..`).
     pub map_lcdc: u32,
+    /// Monotonic generation counters incremented on CPU/DMA writes to VRAM banks A..D (`0..=3`),
+    /// but not on `DISPCAPCNT` captures. Used by hardware renderers to invalidate cached GPU captures.
+    pub bank_cpu_gen: [u32; 4],
     pub(crate) map_abg: [u32; 0x20],
     pub(crate) map_aobj: [u32; 0x10],
     pub(crate) map_bbg: [u32; 0x8],
@@ -140,6 +143,7 @@ impl Vram {
             vram_cnt: [0; 9],
             vram_stat: 0,
             map_lcdc: 0,
+            bank_cpu_gen: [1; 4],
             map_abg: [0; 0x20],
             map_aobj: [0; 0x10],
             map_bbg: [0; 0x8],
@@ -241,10 +245,16 @@ impl Vram {
         self.oam_gen[1] = self.oam_gen[1].wrapping_add(1);
         self.dirty_bank = [[u64::MAX; 4]; 9];
         self.dirty_any = 0x1FF;
+        for g in &mut self.bank_cpu_gen {
+            *g = g.wrapping_add(1);
+        }
     }
 
     /// Invalidates all flat VRAM caches (used on reset and savestate load).
     pub fn reset_cache(&mut self) {
+        for g in &mut self.bank_cpu_gen {
+            *g = g.wrapping_add(1);
+        }
         self.dirty_bank = [[0; 4]; 9];
         self.dirty_any = 0;
         self.cached_abg.fill(0x8000);
@@ -278,6 +288,54 @@ impl Vram {
         let blk = offset >> 9;
         self.dirty_bank[bank][blk >> 6] |= 1u64 << (blk & 63);
         self.dirty_any |= 1u16 << bank;
+    }
+
+    #[inline(always)]
+    fn mark_cpu_dirty(&mut self, bank: usize, offset: usize) {
+        self.mark_dirty(bank, offset);
+        if bank < 4 {
+            self.bank_cpu_gen[bank] = self.bank_cpu_gen[bank].wrapping_add(1);
+        }
+    }
+
+    /// Returns the single VRAM bank (`0..=3`, banks A..D) backing Engine B BG slots
+    /// covering `[base_addr .. base_addr + byte_len)`, if all slots map cleanly to
+    /// that one bank. Used to detect Bank C capture displays on Engine B.
+    #[must_use]
+    pub fn engine_b_bg_capture_bank(&self, base_addr: usize, byte_len: usize) -> Option<u8> {
+        let first_slot = (base_addr >> 14) & 7;
+        let last_slot = ((base_addr + byte_len.saturating_sub(1)) >> 14) & 7;
+        if last_slot < first_slot {
+            return None;
+        }
+        let mask0 = self.map_bbg[first_slot];
+        if mask0 == 0 || !mask0.is_power_of_two() {
+            return None;
+        }
+        let bank = mask0.trailing_zeros() as u8;
+        if bank >= 4 {
+            return None;
+        }
+        if self.map_bbg[(first_slot + 1)..=last_slot].iter().any(|&m| m != mask0) {
+            return None;
+        }
+        Some(bank)
+    }
+
+    /// Returns the single VRAM bank (`0..=3`) mapped to 3D texture slot `slot` (`0..4`), if any.
+    #[must_use]
+    pub fn texture_slot_bank(&self, slot: usize) -> Option<u8> {
+        if slot >= 4 {
+            return None;
+        }
+        let mask = self.map_texture[slot];
+        if mask != 0 && mask.is_power_of_two() {
+            let bank = mask.trailing_zeros() as u8;
+            if bank < 4 {
+                return Some(bank);
+            }
+        }
+        None
     }
 
     /// Maps `VRAMCNT_A` (bank 0) or `VRAMCNT_B` (bank 1).
@@ -685,7 +743,7 @@ impl Vram {
             && (self.map_lcdc & (1 << bank)) != 0
         {
             self.banks[bank][off..off + 2].copy_from_slice(&val.to_le_bytes());
-            self.mark_dirty(bank, off);
+            self.mark_cpu_dirty(bank, off);
         }
     }
 
@@ -696,7 +754,7 @@ impl Vram {
             && (self.map_lcdc & (1 << bank)) != 0
         {
             self.banks[bank][off..off + 4].copy_from_slice(&val.to_le_bytes());
-            self.mark_dirty(bank, off);
+            self.mark_cpu_dirty(bank, off);
         }
     }
 
@@ -750,7 +808,7 @@ impl Vram {
             m &= m - 1;
             let off = addr & VRAM_MASKS[bank];
             self.banks[bank][off] = val;
-            self.mark_dirty(bank, off);
+            self.mark_cpu_dirty(bank, off);
         }
     }
 
@@ -763,7 +821,7 @@ impl Vram {
             m &= m - 1;
             let off = addr & VRAM_MASKS[bank];
             self.banks[bank][off..off + 2].copy_from_slice(&bytes);
-            self.mark_dirty(bank, off);
+            self.mark_cpu_dirty(bank, off);
         }
     }
 
@@ -776,7 +834,7 @@ impl Vram {
             m &= m - 1;
             let off = addr & VRAM_MASKS[bank];
             self.banks[bank][off..off + 4].copy_from_slice(&bytes);
-            self.mark_dirty(bank, off);
+            self.mark_cpu_dirty(bank, off);
         }
     }
 

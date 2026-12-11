@@ -8,6 +8,7 @@ use crate::bus::{
     Bus, CPU_STOP_DMA7, CPU_STOP_DMA9, CPU_STOP_GX_STALL, CPU_STOP_SLEEP, CPU_STOP_WAKEUP,
 };
 use crate::cart::Cartridge;
+use crate::gpu::hw::HwGraphicsBackend;
 use crate::gpu::{FRAME_CYCLES, SCREEN_PIXELS, ScreenLayout};
 
 /// Complete Nintendo DS (NTR) console instance.
@@ -281,9 +282,19 @@ impl Nds {
         Ok(())
     }
 
-    /// Executes one complete video frame (typically 263 scanlines / 560,190 33 MHz cycles).
-    /// Returns the number of scanlines rendered.
+    /// Executes one complete video frame (typically 263 scanlines / 560,190 33 MHz cycles)
+    /// using the built-in software 2D/3D renderer. Returns the number of scanlines rendered.
     pub fn run_frame(&mut self) -> u32 {
+        self.run_frame_inner(None)
+    }
+
+    /// Executes one complete video frame using a pluggable hardware graphics backend
+    /// (such as `dsemu-vulkan`). Returns the number of scanlines rendered.
+    pub fn run_frame_with_hw(&mut self, hw: &mut dyn HwGraphicsBackend) -> u32 {
+        self.run_frame_inner(Some(hw))
+    }
+
+    fn run_frame_inner<'a>(&mut self, mut hw: Option<&mut (dyn HwGraphicsBackend + 'a)>) -> u32 {
         self.bus.spu.clear_output();
         self.bus.frame_start_timestamp = self.bus.scheduler.sys_timestamp;
         self.bus.gpu.total_scanlines = 0;
@@ -311,7 +322,11 @@ impl Nds {
             } else {
                 if (self.bus.cpu_stop & CPU_STOP_WAKEUP) == 0 {
                     let has_fifo_dma = self.bus.dmas_in_mode(0, 0x04);
-                    let act = self.bus.gpu.start_frame(self.bus.power_control9, has_fifo_dma);
+                    let act = self.bus.gpu.start_frame_with_hw(
+                        self.bus.power_control9,
+                        has_fifo_dma,
+                        hw.as_deref_mut(),
+                    );
                     self.bus.apply_gpu_action(act);
                 }
                 self.bus.cpu_stop &= !CPU_STOP_WAKEUP;
@@ -361,7 +376,7 @@ impl Nds {
                     }
 
                     self.sync_arm9_timings();
-                    self.bus.run_system(target);
+                    self.bus.run_system_with_hw(target, hw.as_deref_mut());
 
                     if (self.bus.cpu_stop & CPU_STOP_SLEEP) != 0 {
                         break;

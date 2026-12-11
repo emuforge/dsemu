@@ -12,6 +12,7 @@ use crate::dma::{
 };
 use crate::gpu::gpu3d::GxAction;
 use crate::gpu::gpu3d_soft::Gpu3dRenderer;
+use crate::gpu::hw::HwGraphicsBackend;
 use crate::gpu::{Gpu, GpuAction, LCD_FINISH_FRAME, LCD_START_HBLANK, LCD_START_SCANLINE};
 use crate::ipc::Ipc;
 use crate::math::MathUnit;
@@ -1592,8 +1593,17 @@ impl Bus {
         }
     }
 
-    /// Dispatches all due scheduled hardware events at `timestamp`.
+    /// Dispatches all due scheduled hardware events at `timestamp` (software graphics path).
     pub fn run_system(&mut self, timestamp: u64) {
+        self.run_system_with_hw(timestamp, None);
+    }
+
+    /// Dispatches all due scheduled hardware events at `timestamp`, optionally using a hardware graphics backend.
+    pub fn run_system_with_hw<'a>(
+        &mut self,
+        timestamp: u64,
+        mut hw: Option<&mut (dyn HwGraphicsBackend + 'a)>,
+    ) {
         self.scheduler.sys_timestamp = timestamp;
         let mut mask = self.scheduler.mask;
         let mut i = 0usize;
@@ -1603,7 +1613,7 @@ impl Bus {
                 let func_id = self.scheduler.events[i].func_id;
                 let param = self.scheduler.events[i].param;
                 if let Some(evt) = EventId::from_index(i) {
-                    self.dispatch_event(evt, func_id, param);
+                    self.dispatch_event(evt, func_id, param, hw.as_deref_mut());
                 }
             }
             mask >>= 1;
@@ -1742,20 +1752,26 @@ impl Bus {
         }
     }
 
-    fn dispatch_event(&mut self, evt: EventId, func_id: u32, param: u32) {
+    fn dispatch_event<'a>(
+        &mut self,
+        evt: EventId,
+        func_id: u32,
+        param: u32,
+        hw: Option<&mut (dyn HwGraphicsBackend + 'a)>,
+    ) {
         let now = self.current_sys_ts();
         match evt {
             EventId::Lcd => match func_id {
                 LCD_START_HBLANK => {
-                    let act = self.gpu.start_hblank(param);
+                    let act = self.gpu.start_hblank_with_hw(param, hw);
                     self.apply_gpu_action(act);
                 }
                 LCD_START_SCANLINE => {
-                    let act = self.gpu.start_scanline(param);
+                    let act = self.gpu.start_scanline_with_hw(param, hw);
                     self.apply_gpu_action(act);
                 }
                 LCD_FINISH_FRAME => {
-                    self.gpu.finish_frame(param);
+                    self.gpu.finish_frame_with_hw(param, hw);
                 }
                 _ => {}
             },
