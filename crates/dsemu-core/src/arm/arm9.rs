@@ -53,14 +53,11 @@ pub struct Arm9 {
     /// PU region base/size/enable registers (8 regions).
     pub pu_region: [u32; 8],
 
-    /// Privileged-mode PU attributes per 4 KB page (1 MB).
-    pub pu_priv_map: Box<[u8; 0x10_0000]>,
-    /// User-mode PU attributes per 4 KB page (1 MB).
-    pub pu_user_map: Box<[u8; 0x10_0000]>,
-    /// Whether User-mode PU map is currently active (`(CPSR & 0x1F) == 0x10`).
+    /// Whether User-mode PU permissions are currently active (`(CPSR & 0x1F) == 0x10`).
     pub pu_use_user: bool,
 
-    /// Cached per-4 KB page timings `[code, 16N, 32N, 32S]` (4 MB).
+    /// Unified per-4 KB page table `[code, 16N|PU_R, 32N|PU_W, 32S|PU_X]` (4 MB).
+    /// Bit 7 of bytes 1, 2, 3 encodes active-mode Read, Write, and Execute permission.
     pub mem_timings: Box<[[u8; 4]; 0x10_0000]>,
 }
 
@@ -111,8 +108,6 @@ impl Arm9 {
             pu_code_rw: 0,
             pu_data_rw: 0,
             pu_region: [0; 8],
-            pu_priv_map: vec![0u8; 0x10_0000].into_boxed_slice().try_into().unwrap(),
-            pu_user_map: vec![0u8; 0x10_0000].into_boxed_slice().try_into().unwrap(),
             pu_use_user: false,
             mem_timings: vec![[1u8; 4]; 0x10_0000].into_boxed_slice().try_into().unwrap(),
         }
@@ -149,11 +144,20 @@ impl Arm9 {
     }
 
     #[inline(always)]
-    fn pu_attr(&self, page: usize) -> u8 {
-        if self.pu_use_user {
-            self.pu_user_map[page & 0xF_FFFF]
+    fn make_timing_row(pu: u8, bt: [u8; 4], shift: u32) -> [u8; 4] {
+        let r_bit = if (pu & 0x01) != 0 { 0x80 } else { 0 };
+        let w_bit = if (pu & 0x02) != 0 { 0x80 } else { 0 };
+        let x_bit = if (pu & 0x04) != 0 { 0x80 } else { 0 };
+        let c = if (pu & 0x40) != 0 { 0xFF } else { bt[2].wrapping_shl(shift) };
+        if (pu & 0x10) != 0 {
+            [c, DATA_CACHE_TIMING | r_bit, DATA_CACHE_TIMING | w_bit, 1 | x_bit]
         } else {
-            self.pu_priv_map[page & 0xF_FFFF]
+            [
+                c,
+                (bt[0].wrapping_shl(shift) & 0x7F) | r_bit,
+                (bt[2].wrapping_shl(shift) & 0x7F) | w_bit,
+                (bt[3].wrapping_shl(shift) & 0x7F) | x_bit,
+            ]
         }
     }
 
@@ -183,7 +187,7 @@ impl Arm9 {
         }
     }
 
-    fn apply_pu_region_maps(&mut self, n: u32) -> Option<(u32, u32)> {
+    fn pu_region_span_and_mask(&self, n: u32) -> Option<(usize, usize, u8)> {
         if (self.cp15_control & 1) == 0 {
             return None;
         }
@@ -207,8 +211,8 @@ impl Arm9 {
         };
 
         let size = (((rgn >> 1) & 0x1F) as i32 - 11).max(0) as u32;
-        let start = ((rgn >> 12) >> size) << size;
-        let end = (start + (1u32 << size)).min(0x10_0000);
+        let start = (((rgn >> 12) >> size) << size) as usize;
+        let end = (start + (1usize << size)).min(0x10_0000);
 
         let mut usermask = 0u8;
         let mut privmask = 0u8;
@@ -240,30 +244,71 @@ impl Arm9 {
             _ => {}
         }
 
+        let mut mask = if self.pu_use_user { usermask } else { privmask };
         if (datacache & 1) != 0 {
-            privmask |= 0x10;
-            usermask |= 0x10;
+            mask |= 0x10;
             if (datawrite & 1) != 0 {
-                privmask |= 0x20;
-                usermask |= 0x20;
+                mask |= 0x20;
             }
         }
         if (codecache & 1) != 0 {
-            privmask |= 0x40;
-            usermask |= 0x40;
+            mask |= 0x40;
         }
+        Some((start, end, mask))
+    }
 
-        let s = start as usize;
-        let e = end as usize;
-        self.pu_user_map[s..e].fill(usermask);
-        self.pu_priv_map[s..e].fill(privmask);
-        Some((start, end))
+    fn fill_timings_range<B: ArmBus>(&mut self, bus: &B, s: usize, e: usize, pu_mask: u8) {
+        const BUS_BOUNDS: [usize; 11] = [
+            0x00000, 0x02000, 0x03000, 0x04000, 0x05000, 0x06000, 0x07000, 0x08000, 0x0A000,
+            0x0B000, 0x10_0000,
+        ];
+        if s >= e {
+            return;
+        }
+        let shift = u32::from(bus.arm9_clock_shift());
+        for w in BUS_BOUNDS.windows(2) {
+            let rs = s.max(w[0]);
+            let re = e.min(w[1]);
+            if rs < re {
+                let bt = bus.arm9_bus_timings(rs >> 2);
+                let row = Self::make_timing_row(pu_mask, bt, shift);
+                self.mem_timings[rs..re].fill(row);
+            }
+        }
+    }
+
+    fn update_pu_perms_only(&mut self) {
+        if (self.cp15_control & 1) == 0 {
+            for e in self.mem_timings.iter_mut() {
+                e[1] |= 0x80;
+                e[2] |= 0x80;
+                e[3] |= 0x80;
+            }
+            return;
+        }
+        for e in self.mem_timings.iter_mut() {
+            e[1] &= 0x7F;
+            e[2] &= 0x7F;
+            e[3] &= 0x7F;
+        }
+        for n in 0..8 {
+            if let Some((s, e, mask)) = self.pu_region_span_and_mask(n) {
+                let r = if (mask & 0x01) != 0 { 0x80 } else { 0 };
+                let w = if (mask & 0x02) != 0 { 0x80 } else { 0 };
+                let x = if (mask & 0x04) != 0 { 0x80 } else { 0 };
+                for entry in &mut self.mem_timings[s..e] {
+                    entry[1] = (entry[1] & 0x7F) | r;
+                    entry[2] = (entry[2] & 0x7F) | w;
+                    entry[3] = (entry[3] & 0x7F) | x;
+                }
+            }
+        }
     }
 
     /// Updates a single PU region's permission/cache maps and timing entries.
     pub fn update_pu_region<B: ArmBus>(&mut self, bus: &B, n: u32) {
-        if let Some((start, end)) = self.apply_pu_region_maps(n) {
-            self.update_region_timings(bus, start, end);
+        if let Some((start, end, mask)) = self.pu_region_span_and_mask(n) {
+            self.fill_timings_range(bus, start, end, mask);
         }
     }
 
@@ -277,80 +322,45 @@ impl Arm9 {
             if (self.cp15_control & (1 << 12)) != 0 {
                 mask |= 0x40;
             }
-            self.pu_user_map.fill(mask);
-            self.pu_priv_map.fill(mask);
-            self.update_region_timings(bus, 0, 0x10_0000);
+            self.fill_timings_range(bus, 0, 0x10_0000, mask);
             return;
         }
 
         if update_all {
-            self.pu_user_map.fill(0);
-            self.pu_priv_map.fill(0);
-            for n in 0..8 {
-                let _ = self.apply_pu_region_maps(n);
-            }
-            self.update_region_timings(bus, 0, 0x10_0000);
-        } else {
-            for n in 0..8 {
-                self.update_pu_region(bus, n);
-            }
+            self.fill_timings_range(bus, 0, 0x10_0000, 0);
+        }
+        for n in 0..8 {
+            self.update_pu_region(bus, n);
         }
     }
 
     /// Refreshes per-4 KB page timing entries from the bus timing table.
     pub fn update_region_timings<B: ArmBus>(&mut self, bus: &B, addr_start: u32, addr_end: u32) {
-        let shift = u32::from(bus.arm9_clock_shift());
         let s = addr_start as usize;
         let e = (addr_end as usize).min(0x10_0000);
         if s >= e {
             return;
         }
-        let pu_map: &[u8; 0x10_0000] =
-            if self.pu_use_user { &self.pu_user_map } else { &self.pu_priv_map };
-
-        #[inline(always)]
-        fn make_row(pu: u8, bt: [u8; 4], shift: u32) -> [u8; 4] {
-            let c = if (pu & 0x40) != 0 { 0xFF } else { bt[2].wrapping_shl(shift) };
-            if (pu & 0x10) != 0 {
-                [c, DATA_CACHE_TIMING, DATA_CACHE_TIMING, 1]
-            } else {
-                [c, bt[0].wrapping_shl(shift), bt[2].wrapping_shl(shift), bt[3].wrapping_shl(shift)]
+        if (self.cp15_control & 1) == 0 {
+            let mut mask = 0x07u8;
+            if (self.cp15_control & (1 << 2)) != 0 {
+                mask |= 0x30;
             }
-        }
-
-        let mut i = s;
-        while i < e && (i & 3) != 0 {
-            let bt = bus.arm9_bus_timings(i >> 2);
-            self.mem_timings[i] = make_row(pu_map[i], bt, shift);
-            i += 1;
-        }
-
-        let aligned_end = e & !3;
-        while i < aligned_end {
-            let bt = bus.arm9_bus_timings(i >> 2);
-            let p0 = pu_map[i];
-            let p1 = pu_map[i + 1];
-            let p2 = pu_map[i + 2];
-            let p3 = pu_map[i + 3];
-            if ((p0 ^ p1) | (p0 ^ p2) | (p0 ^ p3)) & 0x50 == 0 {
-                let row = make_row(p0, bt, shift);
-                self.mem_timings[i] = row;
-                self.mem_timings[i + 1] = row;
-                self.mem_timings[i + 2] = row;
-                self.mem_timings[i + 3] = row;
-            } else {
-                self.mem_timings[i] = make_row(p0, bt, shift);
-                self.mem_timings[i + 1] = make_row(p1, bt, shift);
-                self.mem_timings[i + 2] = make_row(p2, bt, shift);
-                self.mem_timings[i + 3] = make_row(p3, bt, shift);
+            if (self.cp15_control & (1 << 12)) != 0 {
+                mask |= 0x40;
             }
-            i += 4;
+            self.fill_timings_range(bus, s, e, mask);
+            return;
         }
-
-        while i < e {
-            let bt = bus.arm9_bus_timings(i >> 2);
-            self.mem_timings[i] = make_row(pu_map[i], bt, shift);
-            i += 1;
+        self.fill_timings_range(bus, s, e, 0);
+        for n in 0..8 {
+            if let Some((rs, re, mask)) = self.pu_region_span_and_mask(n) {
+                let os = rs.max(s);
+                let oe = re.min(e);
+                if os < oe {
+                    self.fill_timings_range(bus, os, oe, mask);
+                }
+            }
         }
     }
 
@@ -381,7 +391,7 @@ impl Arm9 {
         self.state.cpsr = new_cpsr;
         self.update_mode(old_cpsr, new_cpsr, false);
 
-        if (self.pu_attr((self.state.exception_base >> 12) as usize) & 0x04) == 0 {
+        if (self.mem_timings[(self.state.exception_base >> 12) as usize][3] & 0x80) == 0 {
             bus.stop_bad_exception_region();
             return;
         }
@@ -536,7 +546,11 @@ impl ArmCore for Arm9 {
         }
         self.state.swap_banks(old_mode, new_mode);
         if !phony {
-            self.pu_use_user = (new_mode & 0x1F) == 0x10;
+            let new_user = (new_mode & 0x1F) == 0x10;
+            if new_user != self.pu_use_user {
+                self.pu_use_user = new_user;
+                self.update_pu_perms_only();
+            }
         }
     }
 
@@ -550,7 +564,8 @@ impl ArmCore for Arm9 {
             }
         }
 
-        self.region_code_cycles = i32::from(self.mem_timings[(addr >> 12) as usize][0]);
+        let timing_entry = self.mem_timings[(addr >> 12) as usize];
+        self.region_code_cycles = i32::from(timing_entry[0]);
 
         if (addr & 1) != 0 {
             addr &= !1;
@@ -577,15 +592,15 @@ impl ArmCore for Arm9 {
             self.state.cpsr &= !0x20;
         }
 
-        if (self.pu_attr((addr >> 12) as usize) & 0x04) == 0 {
+        if (timing_entry[3] & 0x80) == 0 {
             self.prefetch_abort(bus);
         }
     }
 
     #[inline(always)]
     fn data_read8<B: ArmBus>(&mut self, bus: &mut B, addr: u32) -> u32 {
-        let page = (addr >> 12) as usize;
-        if (self.pu_attr(page) & 0x01) == 0 {
+        let t = self.mem_timings[(addr >> 12) as usize];
+        if (t[1] & 0x80) == 0 {
             self.data_abort(bus);
             return 0;
         }
@@ -599,14 +614,14 @@ impl ArmCore for Arm9 {
             return u32::from(self.dtcm[(addr as usize) & (DTCM_PHYSICAL_SIZE - 1)]);
         }
         let val = u32::from(bus.arm9_read8(addr));
-        self.state.data_cycles = i32::from(self.mem_timings[page][1]);
+        self.state.data_cycles = i32::from(t[1] & 0x7F);
         val
     }
 
     #[inline(always)]
     fn data_read16<B: ArmBus>(&mut self, bus: &mut B, mut addr: u32) -> u32 {
-        let page = (addr >> 12) as usize;
-        if (self.pu_attr(page) & 0x01) == 0 {
+        let t = self.mem_timings[(addr >> 12) as usize];
+        if (t[1] & 0x80) == 0 {
             self.data_abort(bus);
             return 0;
         }
@@ -621,14 +636,14 @@ impl ArmCore for Arm9 {
             return u32::from(read_u16_pow2(&self.dtcm, addr));
         }
         let val = u32::from(bus.arm9_read16(addr));
-        self.state.data_cycles = i32::from(self.mem_timings[page][1]);
+        self.state.data_cycles = i32::from(t[1] & 0x7F);
         val
     }
 
     #[inline(always)]
     fn data_read32<B: ArmBus>(&mut self, bus: &mut B, mut addr: u32) -> u32 {
-        let page = (addr >> 12) as usize;
-        if (self.pu_attr(page) & 0x01) == 0 {
+        let t = self.mem_timings[(addr >> 12) as usize];
+        if (t[1] & 0x80) == 0 {
             self.data_abort(bus);
             return 0;
         }
@@ -643,7 +658,7 @@ impl ArmCore for Arm9 {
             return read_u32_pow2(&self.dtcm, addr);
         }
         let val = bus.arm9_read32(addr);
-        self.state.data_cycles = i32::from(self.mem_timings[page][2]);
+        self.state.data_cycles = i32::from(t[2] & 0x7F);
         val
     }
 
@@ -659,14 +674,14 @@ impl ArmCore for Arm9 {
             return read_u32_pow2(&self.dtcm, addr);
         }
         let val = bus.arm9_read32(addr);
-        self.state.data_cycles += i32::from(self.mem_timings[(addr >> 12) as usize][3]);
+        self.state.data_cycles += i32::from(self.mem_timings[(addr >> 12) as usize][3] & 0x7F);
         val
     }
 
     #[inline(always)]
     fn data_write8<B: ArmBus>(&mut self, bus: &mut B, addr: u32, val: u8) {
-        let page = (addr >> 12) as usize;
-        if (self.pu_attr(page) & 0x02) == 0 {
+        let t = self.mem_timings[(addr >> 12) as usize];
+        if (t[2] & 0x80) == 0 {
             self.data_abort(bus);
             return;
         }
@@ -682,13 +697,13 @@ impl ArmCore for Arm9 {
             return;
         }
         bus.arm9_write8(addr, val);
-        self.state.data_cycles = i32::from(self.mem_timings[page][1]);
+        self.state.data_cycles = i32::from(t[1] & 0x7F);
     }
 
     #[inline(always)]
     fn data_write16<B: ArmBus>(&mut self, bus: &mut B, mut addr: u32, val: u16) {
-        let page = (addr >> 12) as usize;
-        if (self.pu_attr(page) & 0x02) == 0 {
+        let t = self.mem_timings[(addr >> 12) as usize];
+        if (t[2] & 0x80) == 0 {
             self.data_abort(bus);
             return;
         }
@@ -705,13 +720,13 @@ impl ArmCore for Arm9 {
             return;
         }
         bus.arm9_write16(addr, val);
-        self.state.data_cycles = i32::from(self.mem_timings[page][1]);
+        self.state.data_cycles = i32::from(t[1] & 0x7F);
     }
 
     #[inline(always)]
     fn data_write32<B: ArmBus>(&mut self, bus: &mut B, mut addr: u32, val: u32) {
-        let page = (addr >> 12) as usize;
-        if (self.pu_attr(page) & 0x02) == 0 {
+        let t = self.mem_timings[(addr >> 12) as usize];
+        if (t[2] & 0x80) == 0 {
             self.data_abort(bus);
             return;
         }
@@ -728,7 +743,7 @@ impl ArmCore for Arm9 {
             return;
         }
         bus.arm9_write32(addr, val);
-        self.state.data_cycles = i32::from(self.mem_timings[page][2]);
+        self.state.data_cycles = i32::from(t[2] & 0x7F);
     }
 
     #[inline(always)]
@@ -745,7 +760,7 @@ impl ArmCore for Arm9 {
             return;
         }
         bus.arm9_write32(addr, val);
-        self.state.data_cycles += i32::from(self.mem_timings[(addr >> 12) as usize][3]);
+        self.state.data_cycles += i32::from(self.mem_timings[(addr >> 12) as usize][3] & 0x7F);
     }
 
     #[inline(always)]

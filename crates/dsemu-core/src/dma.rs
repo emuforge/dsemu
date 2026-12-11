@@ -443,17 +443,15 @@ impl DmaChannel {
     pub fn unit_timings9_16(
         &mut self,
         burst_start: bool,
-        regions: &[u32],
-        timings: &[[u8; 8]],
+        src_rgn: u32,
+        src_timings: [u8; 8],
+        dst_rgn: u32,
+        dst_timings: [u8; 8],
     ) -> u32 {
-        let src_id = (self.cur_src_addr >> 14) as usize;
-        let dst_id = (self.cur_dst_addr >> 14) as usize;
-        let src_rgn = regions[src_id];
-        let dst_rgn = regions[dst_id];
-        let src_n = u32::from(timings[src_id][4]);
-        let src_s = u32::from(timings[src_id][5]);
-        let dst_n = u32::from(timings[dst_id][4]);
-        let dst_s = u32::from(timings[dst_id][5]);
+        let src_n = u32::from(src_timings[4]);
+        let src_s = u32::from(src_timings[5]);
+        let dst_n = u32::from(dst_timings[4]);
+        let dst_s = u32::from(dst_timings[5]);
 
         if src_rgn == MEM9_MAIN_RAM {
             if dst_rgn == MEM9_MAIN_RAM {
@@ -512,17 +510,15 @@ impl DmaChannel {
     pub fn unit_timings9_32(
         &mut self,
         burst_start: bool,
-        regions: &[u32],
-        timings: &[[u8; 8]],
+        src_rgn: u32,
+        src_timings: [u8; 8],
+        dst_rgn: u32,
+        dst_timings: [u8; 8],
     ) -> u32 {
-        let src_id = (self.cur_src_addr >> 14) as usize;
-        let dst_id = (self.cur_dst_addr >> 14) as usize;
-        let src_rgn = regions[src_id];
-        let dst_rgn = regions[dst_id];
-        let src_n = u32::from(timings[src_id][6]);
-        let src_s = u32::from(timings[src_id][7]);
-        let dst_n = u32::from(timings[dst_id][6]);
-        let dst_s = u32::from(timings[dst_id][7]);
+        let src_n = u32::from(src_timings[6]);
+        let src_s = u32::from(src_timings[7]);
+        let dst_n = u32::from(dst_timings[6]);
+        let dst_s = u32::from(dst_timings[7]);
 
         if src_rgn == MEM9_MAIN_RAM {
             if dst_rgn == MEM9_MAIN_RAM {
@@ -588,17 +584,15 @@ impl DmaChannel {
     pub fn unit_timings7_16(
         &mut self,
         burst_start: bool,
-        regions: &[u32],
-        timings: &[[u8; 4]],
+        src_rgn: u32,
+        src_timings: [u8; 4],
+        dst_rgn: u32,
+        dst_timings: [u8; 4],
     ) -> u32 {
-        let src_id = (self.cur_src_addr >> 15) as usize;
-        let dst_id = (self.cur_dst_addr >> 15) as usize;
-        let src_rgn = regions[src_id];
-        let dst_rgn = regions[dst_id];
-        let src_n = u32::from(timings[src_id][0]);
-        let src_s = u32::from(timings[src_id][1]);
-        let dst_n = u32::from(timings[dst_id][0]);
-        let dst_s = u32::from(timings[dst_id][1]);
+        let src_n = u32::from(src_timings[0]);
+        let src_s = u32::from(src_timings[1]);
+        let dst_n = u32::from(dst_timings[0]);
+        let dst_s = u32::from(dst_timings[1]);
 
         if src_rgn == MEM7_MAIN_RAM {
             if dst_rgn == MEM7_MAIN_RAM {
@@ -663,17 +657,15 @@ impl DmaChannel {
     pub fn unit_timings7_32(
         &mut self,
         burst_start: bool,
-        regions: &[u32],
-        timings: &[[u8; 4]],
+        src_rgn: u32,
+        src_timings: [u8; 4],
+        dst_rgn: u32,
+        dst_timings: [u8; 4],
     ) -> u32 {
-        let src_id = (self.cur_src_addr >> 15) as usize;
-        let dst_id = (self.cur_dst_addr >> 15) as usize;
-        let src_rgn = regions[src_id];
-        let dst_rgn = regions[dst_id];
-        let src_n = u32::from(timings[src_id][2]);
-        let src_s = u32::from(timings[src_id][3]);
-        let dst_n = u32::from(timings[dst_id][2]);
-        let dst_s = u32::from(timings[dst_id][3]);
+        let src_n = u32::from(src_timings[2]);
+        let src_s = u32::from(src_timings[3]);
+        let dst_n = u32::from(dst_timings[2]);
+        let dst_s = u32::from(dst_timings[3]);
 
         if src_rgn == MEM7_MAIN_RAM {
             if dst_rgn == MEM7_MAIN_RAM {

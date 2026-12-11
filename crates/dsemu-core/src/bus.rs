@@ -651,14 +651,17 @@ pub struct Bus {
     swram7_base: usize,
     swram7_mask: usize,
 
-    /// ARM9 per-16 KB bus timing table `[CPU N16, S16, N32, S32, DMA N16, S16, N32, S32]`.
-    pub arm9_mem_timings: Box<[[u8; 8]; 0x4_0000]>,
-    /// ARM9 per-16 KB region tag table.
-    pub arm9_regions: Box<[u32; 0x4_0000]>,
-    /// ARM7 per-32 KB bus timing table `[N16, S16, N32, S32]`.
-    pub arm7_mem_timings: Box<[[u8; 4]; 0x2_0000]>,
-    /// ARM7 per-32 KB region tag table.
-    pub arm7_regions: Box<[u32; 0x2_0000]>,
+    // Dynamic waitstate rows for GBA slot (0x08..0x0B) and Wi-Fi (0x0480..0x0481).
+    gba_rom_region9: u32,
+    gba_rom_timings9: [u8; 8],
+    gba_ram_region9: u32,
+    gba_ram_timings9: [u8; 8],
+    gba_rom_region7: u32,
+    gba_rom_timings7: [u8; 4],
+    gba_ram_region7: u32,
+    gba_ram_timings7: [u8; 4],
+    wifi0_timings7: [u8; 4],
+    wifi1_timings7: [u8; 4],
     /// Pending 4 KB page range requiring `Arm9::update_region_timings`.
     pub(crate) arm9_timings_dirty: Option<(u32, u32)>,
 
@@ -762,10 +765,16 @@ impl Bus {
             swram9_mask: 0,
             swram7_base: 0,
             swram7_mask: 0,
-            arm9_mem_timings: vec![[1u8; 8]; 0x4_0000].into_boxed_slice().try_into().unwrap(),
-            arm9_regions: vec![0u32; 0x4_0000].into_boxed_slice().try_into().unwrap(),
-            arm7_mem_timings: vec![[1u8; 4]; 0x2_0000].into_boxed_slice().try_into().unwrap(),
-            arm7_regions: vec![0u32; 0x2_0000].into_boxed_slice().try_into().unwrap(),
+            gba_rom_region9: 0,
+            gba_rom_timings9: [4, 1, 4, 1, 1, 1, 1, 1],
+            gba_ram_region9: 0,
+            gba_ram_timings9: [4, 1, 4, 1, 1, 1, 1, 1],
+            gba_rom_region7: 0,
+            gba_rom_timings7: [1, 1, 1, 1],
+            gba_ram_region7: 0,
+            gba_ram_timings7: [1, 1, 1, 1],
+            wifi0_timings7: [1, 1, 1, 1],
+            wifi1_timings7: [1, 1, 1, 1],
             arm9_timings_dirty: None,
             scheduler: Scheduler::new(),
             gpu: Gpu::new(),
@@ -883,69 +892,79 @@ impl Bus {
 
     // ---- Bus timing tables ----
 
-    fn set_arm9_region_timings(
-        &mut self,
-        addrstart: u32,
-        addrend: u32,
-        region: u32,
-        buswidth: u8,
-        nonseq: u8,
-        seq: u8,
-    ) {
-        let s = (addrstart >> 2) as usize;
-        let e = (addrend >> 2) as usize;
-        let n16 = nonseq;
-        let s16 = seq;
-        let (n32, s32) = if buswidth == 16 { (n16 + s16, s16 + s16) } else { (n16, s16) };
+    #[inline(always)]
+    const fn make_arm9_row(region: u32, buswidth: u8, nonseq: u8, seq: u8) -> [u8; 8] {
+        let (n32, s32) = if buswidth == 16 { (nonseq + seq, seq + seq) } else { (nonseq, seq) };
         let cpu_n = if region == MEM9_MAIN_RAM { 0 } else { 3 };
-        let row = [n16 + cpu_n, s16, n32 + cpu_n, s32, n16, s16, n32, s32];
-        for i in s..e {
-            self.arm9_mem_timings[i] = row;
-            self.arm9_regions[i] = region;
-        }
+        [nonseq + cpu_n, seq, n32 + cpu_n, s32, nonseq, seq, n32, s32]
+    }
+
+    #[inline(always)]
+    const fn make_arm7_row(buswidth: u8, nonseq: u8, seq: u8) -> [u8; 4] {
+        let (n32, s32) = if buswidth == 16 { (nonseq + seq, seq + seq) } else { (nonseq, seq) };
+        [nonseq, seq, n32, s32]
+    }
+
+    #[inline(always)]
+    fn mark_arm9_timings_dirty(&mut self, addrstart: u32, addrend: u32) {
         self.arm9_timings_dirty = Some(match self.arm9_timings_dirty {
             Some((ps, pe)) => (ps.min(addrstart), pe.max(addrend)),
             None => (addrstart, addrend),
         });
     }
 
-    fn set_arm7_region_timings(
-        &mut self,
-        addrstart: u32,
-        addrend: u32,
-        region: u32,
-        buswidth: u8,
-        nonseq: u8,
-        seq: u8,
-    ) {
-        let s = (addrstart >> 3) as usize;
-        let e = (addrend >> 3) as usize;
-        let n16 = nonseq;
-        let s16 = seq;
-        let (n32, s32) = if buswidth == 16 { (n16 + s16, s16 + s16) } else { (n16, s16) };
-        let row = [n16, s16, n32, s32];
-        for i in s..e {
-            self.arm7_mem_timings[i] = row;
-            self.arm7_regions[i] = region;
+    #[inline(always)]
+    fn arm9_region_and_timings(&self, addr: u32) -> (u32, [u8; 8]) {
+        match addr >> 24 {
+            0x02 => (MEM9_MAIN_RAM, [8, 1, 9, 2, 8, 1, 9, 2]),
+            0x03 => (MEM9_WRAM, [4, 1, 4, 1, 1, 1, 1, 1]),
+            0x04 => (MEM9_IO, [4, 1, 4, 1, 1, 1, 1, 1]),
+            0x05 => (MEM9_PAL, [4, 1, 5, 2, 1, 1, 2, 2]),
+            0x06 => (MEM9_VRAM, [4, 1, 5, 2, 1, 1, 2, 2]),
+            0x07 => (MEM9_OAM, [4, 1, 4, 1, 1, 1, 1, 1]),
+            0x08 | 0x09 => (self.gba_rom_region9, self.gba_rom_timings9),
+            0x0A => (self.gba_ram_region9, self.gba_ram_timings9),
+            0xFF if (addr & 0xFFFF_0000) == 0xFFFF_0000 => (MEM9_BIOS, [4, 1, 4, 1, 1, 1, 1, 1]),
+            _ => (0, [4, 1, 4, 1, 1, 1, 1, 1]),
+        }
+    }
+
+    #[inline(always)]
+    fn arm7_region_and_timings(&self, addr: u32) -> (u32, [u8; 4]) {
+        match addr >> 24 {
+            0x03 => (MEM7_WRAM, [1, 1, 1, 1]),
+            0x02 => (MEM7_MAIN_RAM, [8, 1, 9, 2]),
+            0x04 => {
+                if addr < 0x0480_0000 {
+                    (MEM7_IO, [1, 1, 1, 1])
+                } else if addr < 0x0480_8000 {
+                    (MEM7_WIFI0, self.wifi0_timings7)
+                } else if addr < 0x0481_0000 {
+                    (MEM7_WIFI1, self.wifi1_timings7)
+                } else {
+                    (0, [1, 1, 1, 1])
+                }
+            }
+            0x06 => (MEM7_VRAM, [1, 1, 2, 2]),
+            0x00 if addr < 0x0001_0000 => (MEM7_BIOS, [1, 1, 1, 1]),
+            0x08 | 0x09 => (self.gba_rom_region7, self.gba_rom_timings7),
+            0x0A => (self.gba_ram_region7, self.gba_ram_timings7),
+            _ => (0, [1, 1, 1, 1]),
         }
     }
 
     fn init_timings(&mut self) {
-        self.set_arm9_region_timings(0x00000, 0x10_0000, 0, 32, 1, 1);
-        self.set_arm9_region_timings(0xFFFF0, 0x10_0000, MEM9_BIOS, 32, 1, 1);
-        self.set_arm9_region_timings(0x02000, 0x03000, MEM9_MAIN_RAM, 16, 8, 1);
-        self.set_arm9_region_timings(0x03000, 0x04000, MEM9_WRAM, 32, 1, 1);
-        self.set_arm9_region_timings(0x04000, 0x05000, MEM9_IO, 32, 1, 1);
-        self.set_arm9_region_timings(0x05000, 0x06000, MEM9_PAL, 16, 1, 1);
-        self.set_arm9_region_timings(0x06000, 0x07000, MEM9_VRAM, 16, 1, 1);
-        self.set_arm9_region_timings(0x07000, 0x08000, MEM9_OAM, 32, 1, 1);
-
-        self.set_arm7_region_timings(0x00000, 0x10_0000, 0, 32, 1, 1);
-        self.set_arm7_region_timings(0x00000, 0x00010, MEM7_BIOS, 32, 1, 1);
-        self.set_arm7_region_timings(0x02000, 0x03000, MEM7_MAIN_RAM, 16, 8, 1);
-        self.set_arm7_region_timings(0x03000, 0x04000, MEM7_WRAM, 32, 1, 1);
-        self.set_arm7_region_timings(0x04000, 0x04800, MEM7_IO, 32, 1, 1);
-        self.set_arm7_region_timings(0x06000, 0x07000, MEM7_VRAM, 16, 1, 1);
+        self.gba_rom_region9 = 0;
+        self.gba_rom_timings9 = Self::make_arm9_row(0, 32, 1, 1);
+        self.gba_ram_region9 = 0;
+        self.gba_ram_timings9 = Self::make_arm9_row(0, 32, 1, 1);
+        self.gba_rom_region7 = 0;
+        self.gba_rom_timings7 = Self::make_arm7_row(32, 1, 1);
+        self.gba_ram_region7 = 0;
+        self.gba_ram_timings7 = Self::make_arm7_row(32, 1, 1);
+        self.wifi0_timings7 = Self::make_arm7_row(32, 1, 1);
+        self.wifi1_timings7 = Self::make_arm7_row(32, 1, 1);
+        self.mark_arm9_timings_dirty(0x00000, 0x10_0000);
     }
 
     /// Maps Shared WRAM (`WRAMCNT` at `0x04000247`).
@@ -986,25 +1005,19 @@ impl Bus {
         if (self.power_control7 & 0x0002) != 0 {
             const NTIMINGS: [u8; 4] = [10, 8, 6, 18];
             let val = self.wifi_wait_cnt;
-            self.set_arm7_region_timings(
-                0x04800,
-                0x04808,
-                MEM7_WIFI0,
+            self.wifi0_timings7 = Self::make_arm7_row(
                 16,
                 NTIMINGS[(val & 0x3) as usize],
                 if (val & 0x4) != 0 { 4 } else { 6 },
             );
-            self.set_arm7_region_timings(
-                0x04808,
-                0x04810,
-                MEM7_WIFI1,
+            self.wifi1_timings7 = Self::make_arm7_row(
                 16,
                 NTIMINGS[((val >> 3) & 0x3) as usize],
                 if (val & 0x20) != 0 { 4 } else { 10 },
             );
         } else {
-            self.set_arm7_region_timings(0x04800, 0x04808, MEM7_WIFI0, 32, 1, 1);
-            self.set_arm7_region_timings(0x04808, 0x04810, MEM7_WIFI1, 32, 1, 1);
+            self.wifi0_timings7 = Self::make_arm7_row(32, 1, 1);
+            self.wifi1_timings7 = Self::make_arm7_row(32, 1, 1);
         }
     }
 
@@ -1040,16 +1053,25 @@ impl Bus {
         let rom_s = if (curcnt & 0x10) != 0 { 4 } else { 6 };
 
         if curcpu == 0 {
-            self.set_arm9_region_timings(0x08000, 0x0A000, MEM9_GBA_ROM, 16, rom_n, rom_s);
-            self.set_arm9_region_timings(0x0A000, 0x0B000, MEM9_GBA_RAM, 8, ram_n, ram_n);
-            self.set_arm7_region_timings(0x08000, 0x0A000, 0, 32, 1, 1);
-            self.set_arm7_region_timings(0x0A000, 0x0B000, 0, 32, 1, 1);
+            self.gba_rom_region9 = MEM9_GBA_ROM;
+            self.gba_rom_timings9 = Self::make_arm9_row(MEM9_GBA_ROM, 16, rom_n, rom_s);
+            self.gba_ram_region9 = MEM9_GBA_RAM;
+            self.gba_ram_timings9 = Self::make_arm9_row(MEM9_GBA_RAM, 8, ram_n, ram_n);
+            self.gba_rom_region7 = 0;
+            self.gba_rom_timings7 = Self::make_arm7_row(32, 1, 1);
+            self.gba_ram_region7 = 0;
+            self.gba_ram_timings7 = Self::make_arm7_row(32, 1, 1);
         } else {
-            self.set_arm9_region_timings(0x08000, 0x0A000, 0, 32, 1, 1);
-            self.set_arm9_region_timings(0x0A000, 0x0B000, 0, 32, 1, 1);
-            self.set_arm7_region_timings(0x08000, 0x0A000, MEM7_GBA_ROM, 16, rom_n, rom_s);
-            self.set_arm7_region_timings(0x0A000, 0x0B000, MEM7_GBA_RAM, 8, ram_n, ram_n);
+            self.gba_rom_region9 = 0;
+            self.gba_rom_timings9 = Self::make_arm9_row(0, 32, 1, 1);
+            self.gba_ram_region9 = 0;
+            self.gba_ram_timings9 = Self::make_arm9_row(0, 32, 1, 1);
+            self.gba_rom_region7 = MEM7_GBA_ROM;
+            self.gba_rom_timings7 = Self::make_arm7_row(16, rom_n, rom_s);
+            self.gba_ram_region7 = MEM7_GBA_RAM;
+            self.gba_ram_timings7 = Self::make_arm7_row(8, ram_n, ram_n);
         }
+        self.mark_arm9_timings_dirty(0x08000, 0x0B000);
 
         self.gba_open_bus_decay = OPENBUS[((curcnt >> 2) & 0x3) as usize];
     }
@@ -1400,18 +1422,12 @@ impl Bus {
         let is_32 = (self.dmas[idx].cnt & (1 << 26)) != 0;
 
         while self.dmas[idx].iter_count > 0 && !self.dmas[idx].stall {
+            let (src_rgn, src_t) = self.arm9_region_and_timings(self.dmas[idx].cur_src_addr);
+            let (dst_rgn, dst_t) = self.arm9_region_and_timings(self.dmas[idx].cur_dst_addr);
             let cyc = if is_32 {
-                self.dmas[idx].unit_timings9_32(
-                    burst_start,
-                    self.arm9_regions.as_slice(),
-                    self.arm9_mem_timings.as_slice(),
-                )
+                self.dmas[idx].unit_timings9_32(burst_start, src_rgn, src_t, dst_rgn, dst_t)
             } else {
-                self.dmas[idx].unit_timings9_16(
-                    burst_start,
-                    self.arm9_regions.as_slice(),
-                    self.arm9_mem_timings.as_slice(),
-                )
+                self.dmas[idx].unit_timings9_16(burst_start, src_rgn, src_t, dst_rgn, dst_t)
             };
             self.cpu_timestamp[0] += u64::from(cyc) << 1;
             burst_start = false;
@@ -1482,18 +1498,12 @@ impl Bus {
         let is_32 = (self.dmas[idx].cnt & (1 << 26)) != 0;
 
         while self.dmas[idx].iter_count > 0 && !self.dmas[idx].stall {
+            let (src_rgn, src_t) = self.arm7_region_and_timings(self.dmas[idx].cur_src_addr);
+            let (dst_rgn, dst_t) = self.arm7_region_and_timings(self.dmas[idx].cur_dst_addr);
             let cyc = if is_32 {
-                self.dmas[idx].unit_timings7_32(
-                    burst_start,
-                    self.arm7_regions.as_slice(),
-                    self.arm7_mem_timings.as_slice(),
-                )
+                self.dmas[idx].unit_timings7_32(burst_start, src_rgn, src_t, dst_rgn, dst_t)
             } else {
-                self.dmas[idx].unit_timings7_16(
-                    burst_start,
-                    self.arm7_regions.as_slice(),
-                    self.arm7_mem_timings.as_slice(),
-                )
+                self.dmas[idx].unit_timings7_16(burst_start, src_rgn, src_t, dst_rgn, dst_t)
             };
             self.cpu_timestamp[1] += u64::from(cyc);
             burst_start = false;
@@ -3903,7 +3913,7 @@ impl ArmBus for Bus {
 
     #[inline(always)]
     fn arm9_bus_timings(&self, slot14: usize) -> [u8; 4] {
-        let row = self.arm9_mem_timings[slot14 & 0x3_FFFF];
+        let (_, row) = self.arm9_region_and_timings((slot14 as u32) << 14);
         [row[0], row[1], row[2], row[3]]
     }
 
@@ -3914,20 +3924,7 @@ impl ArmBus for Bus {
 
     #[inline(always)]
     fn arm7_bus_timings(&self, slot15: usize) -> [u8; 4] {
-        match slot15 >> 9 {
-            0x03 => [1, 1, 1, 1],
-            0x02 => [8, 1, 9, 2],
-            0x04 => {
-                if slot15 < 0x0900 {
-                    [1, 1, 1, 1]
-                } else {
-                    self.arm7_mem_timings[slot15 & 0x1_FFFF]
-                }
-            }
-            0x06 => [1, 1, 2, 2],
-            0x08..=0x0A => self.arm7_mem_timings[slot15 & 0x1_FFFF],
-            _ => [1, 1, 1, 1],
-        }
+        self.arm7_region_and_timings((slot15 as u32) << 15).1
     }
 
     #[inline]
