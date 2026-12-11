@@ -93,6 +93,51 @@ impl Rtc {
         self.schedule_timer(true, sched, now)
     }
 
+    /// Converts whole local seconds since `1970-01-01 00:00:00` into
+    /// `(year, month, day, hour, minute, second)` clamped to the Nintendo DS RTC range
+    /// (`2000-01-01 00:00:00`..=`2099-12-31 23:59:59`).
+    #[must_use]
+    pub const fn unix_to_date_time(seconds: u64) -> (i32, i32, i32, i32, i32, i32) {
+        /// `2000-01-01 00:00:00` in whole seconds since `1970-01-01 00:00:00`.
+        const MIN_DS_UNIX: u64 = 946_684_800;
+        /// `2099-12-31 23:59:59` in whole seconds since `1970-01-01 00:00:00`.
+        const MAX_DS_UNIX: u64 = 4_102_444_799;
+
+        let clamped = if seconds < MIN_DS_UNIX {
+            MIN_DS_UNIX
+        } else if seconds > MAX_DS_UNIX {
+            MAX_DS_UNIX
+        } else {
+            seconds
+        };
+
+        let days = (clamped / 86_400) as i64;
+        let rem = (clamped % 86_400) as i32;
+        let hour = rem / 3600;
+        let minute = (rem % 3600) / 60;
+        let second = rem % 60;
+
+        // Howard Hinnant's civil-from-days Gregorian calendar conversion.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as i32;
+        let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as i32;
+        let year = (if month <= 2 { y + 1 } else { y }) as i32;
+        (year, month, day, hour, minute, second)
+    }
+
+    /// Sets the RTC date and time from local seconds since `1970-01-01 00:00:00`
+    /// (clamped to `2000-01-01 00:00:00`..=`2099-12-31 23:59:59`).
+    pub fn set_unix_time(&mut self, seconds: u64) {
+        let (year, month, day, hour, minute, second) = Self::unix_to_date_time(seconds);
+        self.set_date_time(year, month, day, hour, minute, second);
+    }
+
     /// Sets the RTC date and time (clamped to 2000-2099) and clears the power-lost flag.
     pub fn set_date_time(
         &mut self,
@@ -703,5 +748,30 @@ mod tests {
         assert_eq!(dt[4] & 0x3F, 0x00); // 00h
         assert_eq!(dt[5], 0x00); // 00m
         assert_eq!(dt[6], 0x00); // 00s
+    }
+
+    #[test]
+    fn rtc_unix_time_converts_leap_years_and_clamps_to_ds_range() {
+        let mut rtc = Rtc::new();
+        rtc.set_unix_time(946_684_800);
+        assert_eq!(rtc.get_date_time(), (2000, 1, 1, 0, 0, 0));
+
+        // 2000-02-29 12:34:56 (leap day)
+        rtc.set_unix_time(951_827_696);
+        assert_eq!(rtc.get_date_time(), (2000, 2, 29, 12, 34, 56));
+
+        // 2024-02-29 23:59:59 (leap day)
+        rtc.set_unix_time(1_709_251_199);
+        assert_eq!(rtc.get_date_time(), (2024, 2, 29, 23, 59, 59));
+
+        // 2099-12-31 23:59:59 (DS RTC upper bound)
+        rtc.set_unix_time(4_102_444_799);
+        assert_eq!(rtc.get_date_time(), (2099, 12, 31, 23, 59, 59));
+
+        // Out-of-range timestamps clamp cleanly to [2000-01-01, 2099-12-31].
+        rtc.set_unix_time(0);
+        assert_eq!(rtc.get_date_time(), (2000, 1, 1, 0, 0, 0));
+        rtc.set_unix_time(u64::MAX);
+        assert_eq!(rtc.get_date_time(), (2099, 12, 31, 23, 59, 59));
     }
 }

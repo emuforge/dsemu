@@ -10,6 +10,7 @@ use dsemu_core::arm::CpuJitBackend;
 #[cfg(not(target_family = "wasm"))]
 use dsemu_core::gpu::hw::HwGraphicsBackend;
 use dsemu_core::gpu::{ScreenLayout, ScreenRotation};
+use forge_app::clock::local_time;
 use forge_app::screen::Screen;
 #[cfg(all(unix, not(target_family = "wasm")))]
 use forge_app::screen::{SharedBuffer, SharedPicture};
@@ -343,6 +344,7 @@ impl Game {
         }
         let mut nds = Nds::new();
         nds.load_rom(&game, None)?;
+        nds.set_rtc_unix_time(local_time());
         let battery = nds.save_data().map(<[u8]>::to_vec);
 
         let layout = layout_from_setting(start.get(SETTING_LAYOUT).copied().unwrap_or(0));
@@ -541,6 +543,7 @@ impl Console for Game {
 
     fn reset(&mut self) -> bool {
         self.nds.reset();
+        self.nds.set_rtc_unix_time(local_time());
         #[cfg(not(target_family = "wasm"))]
         {
             if let Some(vk) = self.vulkan.as_mut() {

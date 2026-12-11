@@ -452,6 +452,25 @@ impl Nds {
         self.bus.set_mic_blow(blowing);
     }
 
+    /// Sets the Real-Time Clock date and time (clamped to `2000..=2099`).
+    pub fn set_rtc_date_time(
+        &mut self,
+        year: i32,
+        month: i32,
+        day: i32,
+        hour: i32,
+        minute: i32,
+        second: i32,
+    ) {
+        self.bus.rtc.set_date_time(year, month, day, hour, minute, second);
+    }
+
+    /// Seeds the Real-Time Clock from local seconds since `1970-01-01 00:00:00`
+    /// (clamped to `2000-01-01 00:00:00`..=`2099-12-31 23:59:59`).
+    pub fn set_rtc_unix_time(&mut self, seconds: u64) {
+        self.bus.rtc.set_unix_time(seconds);
+    }
+
     /// Returns the front top-screen 256x192 framebuffer (`RGBA8` packed as `r | g<<8 | b<<16 | 0xFF<<24`).
     #[must_use]
     pub fn framebuffer_top(&self) -> &[u32; SCREEN_PIXELS] {
