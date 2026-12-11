@@ -29,10 +29,13 @@ Gilead Kutnick's BSD-2-Clause `freebios/src/bios_common.s` (see
   backlight register, and software power-off detection.
 - **Device 1 (`FirmwareMem`):** 128 KB generated NTR SPI flash image with valid
   header, Wi-Fi calibration block, access point entries, 1:1 touchscreen
-  calibration, English user settings, and CRC-16 checksums.
-- **Device 2 (`Tsc`):** 12-bit touchscreen ADC (`TouchX` on channel `0x50`,
-  `TouchY` on channel `0x10`, and a silent microphone stub returning centered
-  `0x800` on channel `0x60`).
+  calibration, configurable user settings (`FirmwareProfile`: system language,
+  favorite color, birthday, and nickname, defaulting to English / `"dsemu"`),
+  and CRC-16 checksums.
+- **Device 2 (`Tsc`):** 12-bit touchscreen and microphone ADC (`TouchX` on
+  channel `0x50`, `TouchY` on channel `0x10`, and microphone input on channel
+  `0x60` returning centered silence `0x800` when idle or deterministic white
+  noise when Blow Mic is held).
 
 ## Real-Time Clock
 
@@ -43,3 +46,6 @@ Gilead Kutnick's BSD-2-Clause `freebios/src/bios_common.s` (see
   status registers 1 and 2, alarms 1 and 2, clock adjust, and free register).
 - 32,768 Hz periodic timer driven by `EventId::Rtc` on the 33.513982 MHz
   scheduler, including leap-year calendar rollover and `INT1`/`INT2` IRQ lines.
+- Deterministic `2000-01-01 00:00:00` reset state in `dsemu-core` (and
+  `dsemu-lab`), with host local wall-clock seeding in `apps/dsemu` on game load
+  and reset via `Nds::set_rtc_unix_time`.

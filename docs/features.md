@@ -18,7 +18,7 @@ that every emuforge core has, and emulates the Nintendo DS's hardware. **State**
 | Standard button mapping, with every control able to be mapped again | done |
 | The console's own saves (EEPROM, Flash, FRAM) | done |
 | Ten savestate slots for each game, with pictures, and starting from a state | done |
-| Settings kept between runs, and changed while a game runs (screen layout including Hybrid Top/Bottom, screen gap, render scale, FXAA, texture filtering, GPU, CPU backend) | done |
+| Settings kept between runs, and changed while a game runs (screen layout including Hybrid Top/Bottom, per-game screen rotation `0°`/`90°`/`180°`/`270°` and swap screens, screen gap, render scale, FXAA, texture filtering, DS firmware language and favorite color, GPU, CPU backend) | done |
 | Rewind and fast forward, from forge | done |
 | 3D picture options (render scale 1x-8x, FXAA, nearest/bilinear/anisotropic 4x/16x) | done |
 | Widescreen | not for this console (fixed 256x192 dual LCDs) |
@@ -38,9 +38,9 @@ that every emuforge core has, and emulates the Nintendo DS's hardware. **State**
 | 16-channel SPU (PCM8, PCM16, IMA-ADPCM, PSG, Noise), sound capture, and hardware mixer | done |
 | Slot-1 retail cartridges: EEPROM (512 B, 8 KB, 64 KB, 128 KB), Flash (256 KB-1 MB), FRAM, IR | done |
 | Slot-1 NAND-save cartridges | planned |
-| Controls: D-pad, A/B/X/Y, L/R, Start/Select, touchscreen stylus, lid close | done |
-| Real-time clock (RTC) | done |
-| Microphone input | stubbed silent (`0x800`) |
+| Controls: D-pad, A/B/X/Y, L/R, Start/Select, touchscreen stylus, lid close, Blow Mic noise, quick Swap Screens | done |
+| Real-time clock (RTC) with host local wall-clock seeding in standalone | done |
+| Microphone input | Blow Mic (deterministic noise) done; real host mic planned |
 | Slot-2 GBA cartridge bay | planned |
 | Local wireless / Nintendo Wi-Fi Connection | non-network register/timer stub done |
 | Nintendo DSi (TWL) extensions | planned |
