@@ -27,7 +27,7 @@ static BUTTONS: [Button; 13] = [
     button("down", "down"),
     button("left", "left"),
     button("right", "right"),
-    button("lid", "l2"),
+    button("lid", "none"),
 ];
 
 /// Active-low `KEYINPUT` / `EXTKEYIN` bit indices for the first 12 buttons (Lid is index 12).
@@ -107,7 +107,7 @@ pub static EMULATOR: Emulator = Emulator {
     help: "\
 Keys: arrows or W A S D, X (A), Z (B), S/E (X), A/Q (Y), 1 (L), 2 (R), Enter (Start), Backspace (Select)
 Touchscreen: click and drag on the bottom screen with the mouse
-Gamepad: D-pad or left stick, face buttons (A/B/X/Y), L1/R1 (L/R), L2 (Lid), Start, Select",
+Gamepad: D-pad or left stick, face buttons (A/B/X/Y), L1/R1 (L/R), Start, Select (Lid can be bound in Controls)",
     load: |game, start| Ok(Box::new(Game::load(game, start)?)),
 };
 

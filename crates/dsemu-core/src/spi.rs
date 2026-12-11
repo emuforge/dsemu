@@ -12,7 +12,7 @@ pub const DEFAULT_FIRMWARE_LEN: usize = 0x20000;
 pub const DEFAULT_MAC: [u8; 6] = [0x00, 0x09, 0xBF, 0x11, 0x22, 0x33];
 
 /// Marker placed at header offset `0x08..0x0C` for built-in generated firmware.
-pub const GENERATED_FIRMWARE_ID: [u8; 4] = *b"MELN";
+pub const GENERATED_FIRMWARE_ID: [u8; 4] = *b"DSEM";
 
 const BBINIT: [u8; 0x69] = [
     0x03, 0x17, 0x40, 0x00, 0x1B, 0x6C, 0x48, 0x80, 0x38, 0x00, 0x35, 0x07, 0x00, 0x00, 0x00, 0x00,
@@ -86,7 +86,7 @@ impl Default for Firmware {
 }
 
 impl Firmware {
-    /// Generates a clean 128 KB NTR SPI firmware image matching melonDS's built-in firmware.
+    /// Generates a clean 128 KB NTR SPI firmware image with default `dsemu` user settings.
     #[must_use]
     pub fn new_ntr() -> Self {
         let mut buf = vec![0xFFu8; DEFAULT_FIRMWARE_LEN];
@@ -130,7 +130,7 @@ impl Firmware {
             let ap = &mut buf[ap_base + ap_idx * 256..ap_base + (ap_idx + 1) * 256];
             ap.fill(0);
             if ap_idx == 0 {
-                let ssid = b"melonAP";
+                let ssid = b"dsemuAP";
                 ap[0x40..0x40 + ssid.len()].copy_from_slice(ssid);
                 ap[0xE7] = 0x00; // Normal
             } else {
@@ -146,7 +146,7 @@ impl Firmware {
             write_u16_le(ud, 0x00, 5); // Version
             ud[0x03] = 1; // BirthdayMonth
             ud[0x04] = 1; // BirthdayDay
-            let name = "melonDS";
+            let name = "dsemu";
             for (i, ch) in name.encode_utf16().enumerate() {
                 write_u16_le(ud, 0x06 + i * 2, ch);
             }
@@ -685,7 +685,7 @@ mod tests {
         let mut sched = Scheduler::new();
         // Select firmware (dev 1), enable (bit 15), hold CS (bit 11).
         spi.write_cnt(0x8900);
-        // Send READ command (0x03) + 24-bit address 0x000008 ("MELN").
+        // Send READ command (0x03) + 24-bit address 0x000008 ("DSEM").
         for b in [0x03u8, 0x00, 0x00, 0x08] {
             spi.write_data(b, &mut sched, 0);
             spi.transfer_done();
@@ -696,7 +696,7 @@ mod tests {
             spi.transfer_done();
             *slot = spi.read_data();
         }
-        assert_eq!(&out, b"MELN");
+        assert_eq!(&out, b"DSEM");
     }
 
     #[test]
