@@ -1,0 +1,217 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint scale;
+    uint valid_capture_mask; // bits 0..3: bank A..D holds valid 256x192 hi-res capture
+    uint capture_dst_bank;   // 0..3 if writing hi-res capture this frame, else 0xFF
+    uint capture_flags;      // bit 0: src_a_is_3d, bits 1..2: mode, bits 8..12: eva, bits 16..20: evb, bits 24..27: src_b_bank
+} pc;
+
+struct ScanlineMeta {
+    int  bg0_hofs;
+    uint blend_cnt;
+    uint eva_evb_evy;
+    uint master_bright_a;
+    uint master_bright_b;
+    uint disp_flags;
+    uint cap_b_offset;
+    uint reserved;
+};
+
+layout(std430, binding = 0) readonly buffer EngineANo3d {
+    uint data[];
+} eng_a_no3d;
+
+layout(std430, binding = 1) readonly buffer EngineA3dInfo {
+    uint data[];
+} eng_a_3d_info;
+
+layout(std430, binding = 2) readonly buffer EngineB {
+    uint data[];
+} eng_b;
+
+layout(std430, binding = 3) readonly buffer Scanlines {
+    ScanlineMeta lines[];
+} scanlines;
+
+layout(binding = 4) uniform sampler2D post3dTex;
+layout(binding = 5) uniform sampler2D captureTex[4];
+
+layout(rgba8, binding = 6) uniform writeonly image2D topScreenImg;
+layout(rgba8, binding = 7) uniform writeonly image2D botScreenImg;
+layout(rgba8, binding = 8) uniform writeonly image2D captureOutImg;
+
+uvec3 unpack_rgb18(uint v) {
+    return uvec3(v & 0x3Fu, (v >> 8) & 0x3Fu, (v >> 16) & 0x3Fu);
+}
+
+uvec3 color_blend4(uvec3 c1, uvec3 c2, uint eva, uint evb) {
+    return min((c1 * eva + c2 * evb + uvec3(8u)) >> 4, uvec3(63u));
+}
+
+uvec3 color_blend5(uvec3 c1, uvec3 c2, uint a5) {
+    uint eva = a5 + 1u;
+    if (eva >= 32u) {
+        return c1;
+    }
+    uint evb = 32u - eva;
+    return min((c1 * eva + c2 * evb + uvec3(16u)) >> 5, uvec3(63u));
+}
+
+uvec3 color_bright_up(uvec3 c, uint factor, uint bias) {
+    return c + (((uvec3(63u) - c) * factor + uvec3(bias)) >> 4);
+}
+
+uvec3 color_bright_down(uvec3 c, uint factor, uint bias) {
+    return c - ((c * factor + uvec3(bias)) >> 4);
+}
+
+uvec3 apply_master_brightness(uint regval, uvec3 c) {
+    uint mode = regval >> 14;
+    uint factor = min(regval & 0x1Fu, 16u);
+    if (factor == 0u) {
+        return c;
+    }
+    if (mode == 1u) {
+        return color_bright_up(c, factor, 0u);
+    }
+    if (mode == 2u) {
+        return color_bright_down(c, factor, 15u);
+    }
+    return c;
+}
+
+vec4 rgb18_to_rgba8(uvec3 c6) {
+    uvec3 c8 = (c6 << 2) | (c6 >> 4);
+    return vec4(vec3(c8) / 255.0, 1.0);
+}
+
+vec4 fetch_capture(uint bank, ivec2 p) {
+    if (bank == 0u) return texelFetch(captureTex[0], p, 0);
+    if (bank == 1u) return texelFetch(captureTex[1], p, 0);
+    if (bank == 2u) return texelFetch(captureTex[2], p, 0);
+    return texelFetch(captureTex[3], p, 0);
+}
+
+void main() {
+    uint s = max(pc.scale, 1u);
+    ivec2 hi = ivec2(gl_GlobalInvocationID.xy);
+    int w_hi = int(256u * s);
+    int h_hi = int(192u * s);
+    if (hi.x >= w_hi || hi.y >= h_hi) {
+        return;
+    }
+
+    int ds_x = hi.x / int(s);
+    int ds_y = hi.y / int(s);
+    uint idx = uint(ds_y * 256 + ds_x);
+    ScanlineMeta meta = scanlines.lines[ds_y];
+
+    // Fetch upscaled 3D pixel with per-scanline BG0HOFS scroll.
+    vec4 raw3d = vec4(0.0);
+    if (meta.bg0_hofs != -2147483648) {
+        int sx_hi = hi.x + meta.bg0_hofs * int(s);
+        if (sx_hi >= 0 && sx_hi < w_hi) {
+            raw3d = texelFetch(post3dTex, ivec2(sx_hi, hi.y), 0);
+        }
+    }
+    uvec3 rgb3d = uvec3(clamp(round(raw3d.rgb * 63.0), 0.0, 63.0));
+    uint a3d = uint(clamp(round(raw3d.a * 31.0), 0.0, 31.0));
+
+    // Compose Engine A (2D back -> upscaled 3D -> 2D front).
+    uint no3d_word = eng_a_no3d.data[idx];
+    uint info_word = eng_a_3d_info.data[idx];
+    uint mode = (info_word >> 24) & 3u;
+    uvec3 comp_a;
+
+    uint lcdc_bank_a = (meta.disp_flags >> 8) & 0xFu;
+    if (lcdc_bank_a < 4u && ((pc.valid_capture_mask & (1u << lcdc_bank_a)) != 0u)) {
+        // Engine A Mode 2 displaying a captured VRAM bank: substitute hi-res GPU capture.
+        vec4 cap_c = fetch_capture(lcdc_bank_a, hi);
+        comp_a = uvec3(clamp(round(cap_c.rgb * 63.0), 0.0, 63.0));
+    } else if (mode == 0u || a3d == 0u) {
+        comp_a = unpack_rgb18(no3d_word);
+    } else if (mode == 1u) {
+        uvec3 under = unpack_rgb18(info_word);
+        if ((info_word & (1u << 26)) != 0u) {
+            comp_a = color_blend5(rgb3d, under, a3d);
+        } else if ((info_word & (1u << 27)) != 0u) {
+            uint effect = (meta.blend_cnt >> 6) & 3u;
+            uint evy = (meta.eva_evb_evy >> 16) & 0x1Fu;
+            if (effect == 2u) {
+                comp_a = color_bright_up(rgb3d, evy, 8u);
+            } else if (effect == 3u) {
+                comp_a = color_bright_down(rgb3d, evy, 7u);
+            } else {
+                comp_a = rgb3d;
+            }
+        } else {
+            comp_a = rgb3d;
+        }
+    } else if (mode == 2u) {
+        uvec3 over = unpack_rgb18(info_word);
+        uint eva = meta.eva_evb_evy & 0x1Fu;
+        uint evb = (meta.eva_evb_evy >> 8) & 0x1Fu;
+        comp_a = color_blend4(over, rgb3d, eva, evb);
+    } else {
+        uvec3 over = unpack_rgb18(info_word);
+        uint eva = (info_word >> 26) & 0x1Fu;
+        uint evb = (eva <= 16u) ? (16u - eva) : 0u;
+        comp_a = color_blend4(over, rgb3d, eva, evb);
+    }
+
+    // Engine B (with optional hi-res capture substitution on un-occluded Bank C bitmap pixels).
+    uint b_word = eng_b.data[idx];
+    uvec3 comp_b = unpack_rgb18(b_word);
+    uint cap_bank_b = (meta.disp_flags >> 12) & 0xFu;
+    if ((b_word & (1u << 24)) != 0u
+        && cap_bank_b < 4u
+        && meta.cap_b_offset == 0u
+        && ((pc.valid_capture_mask & (1u << cap_bank_b)) != 0u))
+    {
+        vec4 cap_c = fetch_capture(cap_bank_b, hi);
+        if (cap_c.a > 0.01) {
+            comp_b = uvec3(clamp(round(cap_c.rgb * 63.0), 0.0, 63.0));
+        }
+    }
+
+    vec4 final_a = rgb18_to_rgba8(apply_master_brightness(meta.master_bright_a, comp_a));
+    vec4 final_b = rgb18_to_rgba8(apply_master_brightness(meta.master_bright_b, comp_b));
+
+    bool screen_swap = (meta.disp_flags & 2u) != 0u;
+    if (screen_swap) {
+        imageStore(topScreenImg, hi, final_a);
+        imageStore(botScreenImg, hi, final_b);
+    } else {
+        imageStore(topScreenImg, hi, final_b);
+        imageStore(botScreenImg, hi, final_a);
+    }
+
+    // Hi-res DISPCAPCNT capture output (pre-MASTER_BRIGHT, matching hardware).
+    if (pc.capture_dst_bank < 4u) {
+        bool src_a_is_3d = (pc.capture_flags & 1u) != 0u;
+        uint cap_mode = (pc.capture_flags >> 1) & 3u;
+        vec4 src_a = src_a_is_3d
+            ? vec4(vec3(rgb3d) / 63.0, (a3d > 0u) ? 1.0 : 0.0)
+            : vec4(vec3(comp_a) / 63.0, 1.0);
+
+        vec4 cap_out = src_a;
+        if (cap_mode >= 2u) {
+            uint eva = (pc.capture_flags >> 8) & 0x1Fu;
+            uint evb = (pc.capture_flags >> 16) & 0x1Fu;
+            uint src_b_bank = (pc.capture_flags >> 24) & 0xFu;
+            vec4 src_b = vec4(0.0);
+            if (src_b_bank < 4u && ((pc.valid_capture_mask & (1u << src_b_bank)) != 0u)) {
+                src_b = fetch_capture(src_b_bank, hi);
+            }
+            float fa = float(eva) / 16.0;
+            float fb = float(evb) / 16.0;
+            vec3 blended = clamp(src_a.rgb * src_a.a * fa + src_b.rgb * src_b.a * fb, 0.0, 1.0);
+            float out_a = ((eva > 0u && src_a.a > 0.01) || (evb > 0u && src_b.a > 0.01)) ? 1.0 : 0.0;
+            cap_out = vec4(blended, out_a);
+        }
+        imageStore(captureOutImg, hi, cap_out);
+    }
+}

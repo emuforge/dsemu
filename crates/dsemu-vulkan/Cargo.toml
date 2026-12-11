@@ -1,0 +1,18 @@
+[package]
+name = "dsemu-vulkan"
+description = "Vulkan 3D rasterizer and layered 2D/3D screen compositor for dsemu."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# MIT OR Apache-2.0. Dynamically loads Vulkan (or MoltenVK on macOS) at runtime.
+ash = "0.38.0"
+dsemu-core = { path = "../dsemu-core" }

@@ -1,0 +1,110 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std140, binding = 0) uniform PresentUniforms {
+    uint out_w;
+    uint out_h;
+    uint stride_u32;
+    uint fxaa_enabled;
+    uint num_rects;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    // Up to 3 screen placements: xy = (x, y), zw = (w, h) in output pixels.
+    ivec4 rects[3];
+    // Which screen each rect displays: 0 = Top, 1 = Bottom.
+    uvec4 screens;
+} p;
+
+layout(binding = 1) uniform sampler2D topScreenTex;
+layout(binding = 2) uniform sampler2D botScreenTex;
+
+layout(std430, binding = 3) writeonly buffer OutputBuffer {
+    uint pixels[];
+} out_buf;
+
+float luma(vec3 rgb) {
+    return dot(rgb, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 sample_screen(uint which, vec2 uv) {
+    return (which == 0u) ? texture(topScreenTex, uv).rgb : texture(botScreenTex, uv).rgb;
+}
+
+// Fast FXAA 3.11 edge smoothing on one screen texture.
+vec3 sample_fxaa(uint which, vec2 uv, vec2 rcp_frame) {
+    vec3 rgb_m  = sample_screen(which, uv);
+    vec3 rgb_nw = sample_screen(which, uv + vec2(-1.0, -1.0) * rcp_frame);
+    vec3 rgb_ne = sample_screen(which, uv + vec2( 1.0, -1.0) * rcp_frame);
+    vec3 rgb_sw = sample_screen(which, uv + vec2(-1.0,  1.0) * rcp_frame);
+    vec3 rgb_se = sample_screen(which, uv + vec2( 1.0,  1.0) * rcp_frame);
+
+    float luma_m  = luma(rgb_m);
+    float luma_nw = luma(rgb_nw);
+    float luma_ne = luma(rgb_ne);
+    float luma_sw = luma(rgb_sw);
+    float luma_se = luma(rgb_se);
+
+    float luma_min = min(luma_m, min(min(luma_nw, luma_ne), min(luma_sw, luma_se)));
+    float luma_max = max(luma_m, max(max(luma_nw, luma_ne), max(luma_sw, luma_se)));
+    float range = luma_max - luma_min;
+    if (range < max(0.0312, luma_max * 0.125)) {
+        return rgb_m;
+    }
+
+    vec2 dir;
+    dir.x = -((luma_nw + luma_ne) - (luma_sw + luma_se));
+    dir.y =  ((luma_nw + luma_sw) - (luma_ne + luma_se));
+
+    float dir_reduce = max((luma_nw + luma_ne + luma_sw + luma_se) * (0.25 * 0.125), 1.0 / 128.0);
+    float rcp_dir_min = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+    dir = clamp(dir * rcp_dir_min, vec2(-8.0), vec2(8.0)) * rcp_frame;
+
+    vec3 rgb_a = 0.5 * (
+        sample_screen(which, uv + dir * (1.0 / 3.0 - 0.5)) +
+        sample_screen(which, uv + dir * (2.0 / 3.0 - 0.5))
+    );
+    vec3 rgb_b = rgb_a * 0.5 + 0.25 * (
+        sample_screen(which, uv + dir * -0.5) +
+        sample_screen(which, uv + dir *  0.5)
+    );
+    float luma_b = luma(rgb_b);
+    return (luma_b < luma_min || luma_b > luma_max) ? rgb_a : rgb_b;
+}
+
+uint pack_rgba8(vec3 rgb) {
+    uvec3 c = uvec3(clamp(round(rgb * 255.0), 0.0, 255.0));
+    return c.r | (c.g << 8) | (c.b << 16) | 0xFF000000u;
+}
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (gx >= p.out_w || gy >= p.out_h) {
+        return;
+    }
+
+    int px = int(gx);
+    int py = int(gy);
+    uint out_px = 0xFF000000u; // opaque black gap / border
+
+    for (uint i = 0u; i < p.num_rects; i++) {
+        ivec4 r = p.rects[i];
+        if (px >= r.x && px < r.x + r.z && py >= r.y && py < r.y + r.w) {
+            vec2 uv = (vec2(px - r.x, py - r.y) + vec2(0.5)) / vec2(r.z, r.w);
+            uint which = (i == 0u) ? p.screens.x : ((i == 1u) ? p.screens.y : p.screens.z);
+            vec3 rgb;
+            if (p.fxaa_enabled != 0u) {
+                ivec2 tex_sz = (which == 0u) ? textureSize(topScreenTex, 0) : textureSize(botScreenTex, 0);
+                rgb = sample_fxaa(which, uv, 1.0 / vec2(tex_sz));
+            } else {
+                rgb = sample_screen(which, uv);
+            }
+            out_px = pack_rgba8(rgb);
+            break;
+        }
+    }
+
+    out_buf.pixels[gy * p.stride_u32 + gx] = out_px;
+}
