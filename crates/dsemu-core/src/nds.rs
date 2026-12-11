@@ -10,6 +10,7 @@ use crate::bus::{
 use crate::cart::Cartridge;
 use crate::gpu::hw::HwGraphicsBackend;
 use crate::gpu::{FRAME_CYCLES, SCREEN_PIXELS, ScreenLayout, ScreenRotation};
+use crate::spi::FirmwareProfile;
 
 /// Complete Nintendo DS (NTR) console instance.
 #[derive(Clone)]
@@ -471,6 +472,13 @@ impl Nds {
         self.bus.rtc.set_unix_time(seconds);
     }
 
+    /// Applies user profile fields (language, favorite color, birthday, nickname) to the
+    /// generated SPI firmware's user settings blocks. Call before [`Self::load_rom`] or
+    /// [`Self::setup_direct_boot`] so direct-boot Main RAM mirrors pick up the settings.
+    pub fn set_firmware_profile(&mut self, profile: &FirmwareProfile) {
+        self.bus.spi.firmware_mem.firmware.apply_profile(profile);
+    }
+
     /// Returns the front top-screen 256x192 framebuffer (`RGBA8` packed as `r | g<<8 | b<<16 | 0xFF<<24`).
     #[must_use]
     pub fn framebuffer_top(&self) -> &[u32; SCREEN_PIXELS] {
@@ -675,5 +683,20 @@ mod tests {
             "unexpected audio sample count: {}",
             samples.len()
         );
+    }
+
+    #[test]
+    fn direct_boot_copies_configured_firmware_profile_to_main_ram() {
+        let rom = make_bootable_test_nds();
+        let mut nds = Nds::new();
+        nds.set_firmware_profile(&FirmwareProfile {
+            language: crate::spi::FirmwareLanguage::Japanese,
+            favorite_color: 4,
+            ..FirmwareProfile::default()
+        });
+        nds.load_rom(&rom, None).expect("load test nds");
+        // Direct boot mirrors effective user settings at Main RAM 0x027F_FC80.
+        assert_eq!(nds.bus.arm9_read8(0x027F_FC80 + 0x02), 4);
+        assert_eq!(nds.bus.arm9_read16(0x027F_FC80 + 0x64) & 0x07, 0);
     }
 }

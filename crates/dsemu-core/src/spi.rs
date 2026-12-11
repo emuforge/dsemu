@@ -71,6 +71,61 @@ fn read_u16_le(buf: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([buf[off], buf[off + 1]])
 }
 
+/// System language stored in DS SPI firmware user settings (`0x64` bits `0..=2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FirmwareLanguage {
+    /// Japanese (`0`).
+    Japanese = 0,
+    /// English (`1`, default).
+    #[default]
+    English = 1,
+    /// French (`2`).
+    French = 2,
+    /// German (`3`).
+    German = 3,
+    /// Italian (`4`).
+    Italian = 4,
+    /// Spanish (`5`).
+    Spanish = 5,
+}
+
+impl FirmwareLanguage {
+    /// Returns the 3-bit DS firmware language code (`0..=5`).
+    #[inline]
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+}
+
+/// User profile fields stored in the generated NTR SPI firmware's user settings blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirmwareProfile {
+    /// System language (`0x64` bits `0..=2`).
+    pub language: FirmwareLanguage,
+    /// Favorite color index (`0..=15` at offset `0x02`).
+    pub favorite_color: u8,
+    /// Birthday month (`1..=12` at offset `0x03`).
+    pub birthday_month: u8,
+    /// Birthday day (`1..=31`, clamped to the month's length, at offset `0x04`).
+    pub birthday_day: u8,
+    /// Player nickname (up to 10 UTF-16 code units at offset `0x06`).
+    pub nickname: String,
+}
+
+impl Default for FirmwareProfile {
+    fn default() -> Self {
+        Self {
+            language: FirmwareLanguage::English,
+            favorite_color: 0,
+            birthday_month: 1,
+            birthday_day: 1,
+            nickname: "dsemu".to_string(),
+        }
+    }
+}
+
 /// SPI flash firmware image (128 KB generated NTR firmware by default).
 #[derive(Clone, Debug)]
 pub struct Firmware {
@@ -90,6 +145,12 @@ impl Firmware {
     /// Generates a clean 128 KB NTR SPI firmware image with default `dsemu` user settings.
     #[must_use]
     pub fn new_ntr() -> Self {
+        Self::new_ntr_with_profile(&FirmwareProfile::default())
+    }
+
+    /// Generates a clean 128 KB NTR SPI firmware image populated with `profile`.
+    #[must_use]
+    pub fn new_ntr_with_profile(profile: &FirmwareProfile) -> Self {
         let mut buf = vec![0xFFu8; DEFAULT_FIRMWARE_LEN];
         let mask = (DEFAULT_FIRMWARE_LEN - 1) as u32;
 
@@ -140,25 +201,40 @@ impl Firmware {
             ap[0xEF] = 0x01; // ConnectionConfigured
         }
 
-        // User data blocks (2 x 256 bytes at user_off).
-        for slot in 0..2 {
-            let ud = &mut buf[user_off + slot * 256..user_off + (slot + 1) * 256];
-            ud.fill(0);
-            write_u16_le(ud, 0x00, 5); // Version
-            ud[0x03] = 1; // BirthdayMonth
-            ud[0x04] = 1; // BirthdayDay
-            let name = "dsemu";
-            for (i, ch) in name.encode_utf16().enumerate() {
-                write_u16_le(ud, 0x06 + i * 2, ch);
-            }
-            write_u16_le(ud, 0x1A, name.len() as u16);
-            write_u16_le(ud, 0x64, 0x0001 | (3 << 4)); // English | Max backlight
-        }
-
         let mut fw = Self { data: buf, mask };
-        fw.apply_touch_calibration();
-        fw.update_checksums();
+        fw.apply_profile(profile);
         fw
+    }
+
+    /// Writes `profile` into both 256-byte user settings blocks, reapplies 1:1 touchscreen
+    /// calibration, and recomputes all firmware CRC-16 checksums.
+    pub fn apply_profile(&mut self, profile: &FirmwareProfile) {
+        const MAX_MONTH_DAYS: [u8; 13] = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let color = profile.favorite_color.min(15);
+        let month = profile.birthday_month.clamp(1, 12);
+        let day = profile.birthday_day.clamp(1, MAX_MONTH_DAYS[usize::from(month)]);
+        let utf16: Vec<u16> = profile.nickname.encode_utf16().take(10).collect();
+
+        let user_off = self.user_settings_offset();
+        for slot in 0..2 {
+            let base = (user_off + slot * 256) & (self.mask as usize);
+            if base + 256 <= self.data.len() {
+                let ud = &mut self.data[base..base + 256];
+                ud.fill(0);
+                write_u16_le(ud, 0x00, 5); // Version
+                ud[0x02] = color;
+                ud[0x03] = month;
+                ud[0x04] = day;
+                for (i, &ch) in utf16.iter().enumerate() {
+                    write_u16_le(ud, 0x06 + i * 2, ch);
+                }
+                write_u16_le(ud, 0x1A, utf16.len() as u16);
+                // Language (bits 0..=2) | Max backlight (3 << 4).
+                write_u16_le(ud, 0x64, profile.language.as_u16() | (3 << 4));
+            }
+        }
+        self.apply_touch_calibration();
+        self.update_checksums();
     }
 
     /// Returns the byte offset of the two 256-byte user settings blocks.
@@ -839,5 +915,30 @@ mod tests {
         // Releasing Blow Mic immediately returns centered silence (0x800).
         spi_a.tsc.set_mic_blow(false);
         assert_eq!(read_mic(&mut spi_a, &mut sched, 0xE0), 0x0800);
+    }
+
+    #[test]
+    fn firmware_profile_encodes_language_color_birthday_and_nickname_with_valid_crcs() {
+        let profile = FirmwareProfile {
+            language: FirmwareLanguage::French,
+            favorite_color: 11, // Blue
+            birthday_month: 2,
+            birthday_day: 31, // Clamps to 29
+            nickname: "PlayerOneLong".to_string(),
+        };
+        let fw = Firmware::new_ntr_with_profile(&profile);
+        let mask = fw.mask as usize;
+        assert!(fw.verify_crc16(0xFFFF, 0x7FE00 & mask, 0x70, 0x7FE72 & mask));
+        assert!(fw.verify_crc16(0xFFFF, 0x7FF00 & mask, 0x70, 0x7FF72 & mask));
+
+        let ud = fw.effective_user_data();
+        assert_eq!(read_u16_le(ud, 0x00), 5);
+        assert_eq!(ud[0x02], 11);
+        assert_eq!(ud[0x03], 2);
+        assert_eq!(ud[0x04], 29);
+        assert_eq!(read_u16_le(ud, 0x1A), 10);
+        let decoded: Vec<u16> = (0..10).map(|i| read_u16_le(ud, 0x06 + i * 2)).collect();
+        assert_eq!(String::from_utf16(&decoded).unwrap(), "PlayerOneL");
+        assert_eq!(read_u16_le(ud, 0x64), FirmwareLanguage::French.as_u16() | (3 << 4));
     }
 }

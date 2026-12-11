@@ -10,6 +10,7 @@ use dsemu_core::arm::CpuJitBackend;
 #[cfg(not(target_family = "wasm"))]
 use dsemu_core::gpu::hw::HwGraphicsBackend;
 use dsemu_core::gpu::{ScreenLayout, ScreenRotation};
+use dsemu_core::spi::{FirmwareLanguage, FirmwareProfile};
 use forge_app::clock::local_time;
 use forge_app::screen::Screen;
 #[cfg(all(unix, not(target_family = "wasm")))]
@@ -74,8 +75,10 @@ const SETTING_GAP: usize = 3;
 const SETTING_SCALE: usize = 4;
 const SETTING_AA: usize = 5;
 const SETTING_TEX_FILTER: usize = 6;
-const SETTING_GPU: usize = 7;
-const SETTING_CPU: usize = 8;
+const SETTING_LANGUAGE: usize = 7;
+const SETTING_FAVORITE_COLOR: usize = 8;
+const SETTING_GPU: usize = 9;
+const SETTING_CPU: usize = 10;
 
 const SCALES: [u32; 6] = [1, 2, 3, 4, 6, 8];
 
@@ -106,6 +109,17 @@ fn rotation_from_setting(v: i32) -> ScreenRotation {
         2 => ScreenRotation::Deg180,
         3 => ScreenRotation::Deg270,
         _ => ScreenRotation::Deg0,
+    }
+}
+
+fn language_from_setting(v: i32) -> FirmwareLanguage {
+    match v {
+        1 => FirmwareLanguage::Japanese,
+        2 => FirmwareLanguage::French,
+        3 => FirmwareLanguage::German,
+        4 => FirmwareLanguage::Italian,
+        5 => FirmwareLanguage::Spanish,
+        _ => FirmwareLanguage::English,
     }
 }
 
@@ -163,17 +177,17 @@ fn build_settings(gpu_names: &[String]) -> &'static [Setting] {
             at_reset: false,
             on_controls: false,
             excludes: "",
-            per_game: false,
+            per_game: true,
         },
         Setting {
             name: "swap_screens",
             label: "Swap screens",
-            values: Values::Choice(&["Off", "On"]),
+            values: Values::Toggle,
             default: 0,
             at_reset: false,
             on_controls: false,
             excludes: "",
-            per_game: false,
+            per_game: true,
         },
         Setting {
             name: "screen_gap",
@@ -218,6 +232,45 @@ fn build_settings(gpu_names: &[String]) -> &'static [Setting] {
             values: Values::Choice(&["Nearest", "Bilinear", "Anisotropic 4x", "Anisotropic 16x"]),
             default: 0,
             at_reset: false,
+            on_controls: false,
+            excludes: "",
+            per_game: false,
+        },
+        Setting {
+            name: "language",
+            label: "System language",
+            values: Values::Choice(&[
+                "English", "Japanese", "French", "German", "Italian", "Spanish",
+            ]),
+            default: 0,
+            at_reset: true,
+            on_controls: false,
+            excludes: "",
+            per_game: false,
+        },
+        Setting {
+            name: "favorite_color",
+            label: "Favorite color",
+            values: Values::Choice(&[
+                "Gray",
+                "Brown",
+                "Red",
+                "Pink",
+                "Orange",
+                "Yellow",
+                "Lime",
+                "Green",
+                "Dark Green",
+                "Sea Green",
+                "Turquoise",
+                "Blue",
+                "Dark Blue",
+                "Dark Purple",
+                "Violet",
+                "Magenta",
+            ]),
+            default: 0,
+            at_reset: true,
             on_controls: false,
             excludes: "",
             per_game: false,
@@ -343,6 +396,13 @@ impl Game {
             return Err("file is too small to be a Nintendo DS cartridge".into());
         }
         let mut nds = Nds::new();
+        let profile = FirmwareProfile {
+            language: language_from_setting(start.get(SETTING_LANGUAGE).copied().unwrap_or(0)),
+            favorite_color: start.get(SETTING_FAVORITE_COLOR).copied().unwrap_or(0).clamp(0, 15)
+                as u8,
+            ..FirmwareProfile::default()
+        };
+        nds.set_firmware_profile(&profile);
         nds.load_rom(&game, None)?;
         nds.set_rtc_unix_time(local_time());
         let battery = nds.save_data().map(<[u8]>::to_vec);
