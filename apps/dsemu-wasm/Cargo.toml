@@ -1,0 +1,21 @@
+[package]
+name = "dsemu-wasm"
+description = "dsemu as a WebAssembly core: forge's Wasm adapter over dsemu's core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "dsemu_wasm"
+crate-type = ["cdylib"]
+
+[dependencies]
+dsemu = { path = "../dsemu", default-features = false }
+forge-wasm.workspace = true

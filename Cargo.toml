@@ -19,6 +19,7 @@ publish = false
 forge-state = { git = "https://github.com/emuforge/forge", rev = "7df014fb753e0592cf3e229de06725768d71afe1" }
 forge-app = { git = "https://github.com/emuforge/forge", rev = "7df014fb753e0592cf3e229de06725768d71afe1" }
 forge-libretro = { git = "https://github.com/emuforge/forge", rev = "7df014fb753e0592cf3e229de06725768d71afe1" }
+forge-wasm = { git = "https://github.com/emuforge/forge", rev = "7df014fb753e0592cf3e229de06725768d71afe1" }
 forge-sweep = { git = "https://github.com/emuforge/forge", rev = "7df014fb753e0592cf3e229de06725768d71afe1" }
 forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "7df014fb753e0592cf3e229de06725768d71afe1" }
 

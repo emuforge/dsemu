@@ -77,7 +77,9 @@ const SETTING_AA: usize = 5;
 const SETTING_TEX_FILTER: usize = 6;
 const SETTING_LANGUAGE: usize = 7;
 const SETTING_FAVORITE_COLOR: usize = 8;
+#[cfg(not(target_family = "wasm"))]
 const SETTING_GPU: usize = 9;
+#[cfg(not(target_family = "wasm"))]
 const SETTING_CPU: usize = 10;
 
 const SCALES: [u32; 6] = [1, 2, 3, 4, 6, 8];

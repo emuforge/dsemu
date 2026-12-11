@@ -715,6 +715,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsemu-wasm"
+version = "0.1.0"
+dependencies = [
+ "dsemu",
+ "forge-wasm",
+]
+
+[[package]]
 name = "enum-primitive-derive"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -918,6 +926,16 @@ dependencies = [
  "forge-lab",
  "jpeg-encoder",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "forge-wasm"
+version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=7df014fb753e0592cf3e229de06725768d71afe1#7df014fb753e0592cf3e229de06725768d71afe1"
+dependencies = [
+ "forge-app",
+ "log",
  "serde_json",
 ]
 
