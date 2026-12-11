@@ -94,6 +94,7 @@ fn state_arm_state(s: &mut ArmState, io: &mut StateIo) {
         cur_instr,
         next_instr,
         exception_base,
+        thumb,
     } = s;
     num.state(io);
     cycles.state(io);
@@ -112,6 +113,9 @@ fn state_arm_state(s: &mut ArmState, io: &mut StateIo) {
     cur_instr.state(io);
     state_u32_slice(next_instr, io);
     exception_base.state(io);
+    if io.loading() {
+        *thumb = (*cpsr & 0x20) != 0;
+    }
 }
 
 fn state_arm9(cpu: &mut Arm9, io: &mut StateIo) {
@@ -1131,6 +1135,8 @@ impl Nds {
     /// Serializes the complete console state into a deterministic byte stream.
     #[must_use]
     pub fn save_state(&mut self) -> Vec<u8> {
+        self.arm9.fill_pipeline(&mut self.bus);
+        self.arm7.fill_pipeline(&mut self.bus);
         let mut io = StateIo::save();
         state_nds(self, &mut io);
         io.into_bytes()

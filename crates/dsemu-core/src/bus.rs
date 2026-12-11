@@ -705,6 +705,8 @@ pub struct Bus {
     pub if_reg: [u32; 2],
     /// Pending halt requests for ARM9 / ARM7 (`0` = none, `1` = halt, `2` = stop).
     pub halt_req: [u8; 2],
+    /// Combined event bitmask per CPU: bit 0 = IRQ pending, bit 1 = halt_req, bit 2 = target lowered.
+    pub cpu_event_mask: [u8; 2],
     /// Active stop/stall bitmask (`CPU_STOP_*`).
     pub cpu_stop: u32,
 
@@ -804,6 +806,7 @@ impl Bus {
             ie: [0; 2],
             if_reg: [0; 2],
             halt_req: [0; 2],
+            cpu_event_mask: [0; 2],
             cpu_stop: 0,
             ex_mem_cnt: [0x6000; 2],
             post_flag9: 0,
@@ -852,6 +855,7 @@ impl Bus {
         self.ie = [0; 2];
         self.if_reg = [0; 2];
         self.halt_req = [0; 2];
+        self.cpu_event_mask = [0; 2];
         self.cpu_stop = 0;
 
         self.post_flag9 = 0;
@@ -1040,6 +1044,15 @@ impl Bus {
         self.update_wifi_timings();
         self.gpu.vram.rebuild_after_load();
         self.gpu.rend3d.restart_frame();
+        self.cpu_event_mask = [0; 2];
+        self.refresh_irq_event(0);
+        self.refresh_irq_event(1);
+        if self.halt_req[0] != 0 {
+            self.cpu_event_mask[0] |= 2;
+        }
+        if self.halt_req[1] != 0 {
+            self.cpu_event_mask[1] |= 2;
+        }
     }
 
     fn set_gba_slot_timings(&mut self) {
@@ -1114,9 +1127,11 @@ impl Bus {
         if self.cur_cpu == 0 {
             if target < (self.cpu_target[0] >> 1) {
                 self.cpu_target[0] = target << 1;
+                self.cpu_event_mask[0] |= 4;
             }
         } else if target < self.cpu_target[1] {
             self.cpu_target[1] = target;
+            self.cpu_event_mask[1] |= 4;
         }
     }
 
@@ -1135,9 +1150,24 @@ impl Bus {
 
     // ---- IRQs, Halt, Sleep, Keys, Touch ----
 
+    #[inline(always)]
+    fn refresh_irq_event(&mut self, cpu: usize) {
+        let pending = (self.ime[cpu] & 1) != 0 && (self.ie[cpu] & self.if_reg[cpu]) != 0;
+        self.cpu_event_mask[cpu] = (self.cpu_event_mask[cpu] & !1) | u8::from(pending);
+    }
+
+    #[inline(always)]
+    fn set_halt_req(&mut self, cpu: usize, val: u8) {
+        self.halt_req[cpu] = val;
+        if val != 0 {
+            self.cpu_event_mask[cpu] |= 2;
+        }
+    }
+
     /// Raises IRQ `irq` (0..31) on `cpu` (`0` = ARM9, `1` = ARM7), waking sleep if enabled on ARM7.
     pub fn set_irq(&mut self, cpu: usize, irq: u32) {
         self.if_reg[cpu] |= 1 << irq;
+        self.refresh_irq_event(cpu);
         if cpu == 1 && (self.cpu_stop & CPU_STOP_SLEEP) != 0 && (self.ie[1] & (1 << irq)) != 0 {
             self.cpu_stop &= !CPU_STOP_SLEEP;
             self.cpu_stop |= CPU_STOP_WAKEUP;
@@ -1148,15 +1178,16 @@ impl Bus {
     /// Clears IRQ bit `irq` on `cpu`.
     pub fn clear_irq(&mut self, cpu: usize, irq: u32) {
         self.if_reg[cpu] &= !(1 << irq);
+        self.refresh_irq_event(cpu);
     }
 
     fn stop_cpu(&mut self, cpu: usize, mask: u32) {
         if cpu != 0 {
             self.cpu_stop |= mask << 16;
-            self.halt_req[1] = 2;
+            self.set_halt_req(1, 2);
         } else {
             self.cpu_stop |= mask;
-            self.halt_req[0] = 2;
+            self.set_halt_req(0, 2);
         }
     }
 
@@ -1174,7 +1205,7 @@ impl Bus {
         }
         self.cpu_stop |= CPU_STOP_GX_STALL;
         if self.cur_cpu == 1 {
-            self.halt_req[0] = 2;
+            self.set_halt_req(0, 2);
         } else {
             for dma in &mut self.dmas[0..4] {
                 dma.stall_if_running();
@@ -1191,7 +1222,7 @@ impl Bus {
             return;
         }
         self.cpu_stop |= CPU_STOP_SLEEP;
-        self.halt_req[1] = 2;
+        self.set_halt_req(1, 2);
     }
 
     fn check_key_irq(&mut self, cpu: usize, oldkey: u32, newkey: u32) {
@@ -2206,7 +2237,10 @@ impl Bus {
                 self.cart_slot.write_rom_command(0, (addr - 0x0400_01A8) as usize, val);
             }
 
-            0x0400_0208 => self.ime[0] = u32::from(val & 1),
+            0x0400_0208 => {
+                self.ime[0] = u32::from(val & 1);
+                self.refresh_irq_event(0);
+            }
 
             0x0400_0240 => self.gpu.vram.map_vram_ab(0, val),
             0x0400_0241 => self.gpu.vram.map_vram_ab(1, val),
@@ -2382,19 +2416,32 @@ impl Bus {
             }
 
             0x0400_0204 => self.set_ex_mem_cnt(0, val, 0xFFFF),
-            0x0400_0208 => self.ime[0] = u32::from(val & 1),
-            0x0400_0210 => self.ie[0] = (self.ie[0] & 0xFFFF_0000) | u32::from(val),
-            0x0400_0212 => self.ie[0] = (self.ie[0] & 0x0000_FFFF) | (u32::from(val) << 16),
+            0x0400_0208 => {
+                self.ime[0] = u32::from(val & 1);
+                self.refresh_irq_event(0);
+            }
+            0x0400_0210 => {
+                self.ie[0] = (self.ie[0] & 0xFFFF_0000) | u32::from(val);
+                self.refresh_irq_event(0);
+            }
+            0x0400_0212 => {
+                self.ie[0] = (self.ie[0] & 0x0000_FFFF) | (u32::from(val) << 16);
+                self.refresh_irq_event(0);
+            }
             0x0400_0214 => {
                 self.if_reg[0] &= !u32::from(val);
                 if self.gpu.gpu3d.fifo_irq_state() {
                     self.set_irq(0, IRQ_GXFIFO);
+                } else {
+                    self.refresh_irq_event(0);
                 }
             }
             0x0400_0216 => {
                 self.if_reg[0] &= !(u32::from(val) << 16);
                 if self.gpu.gpu3d.fifo_irq_state() {
                     self.set_irq(0, IRQ_GXFIFO);
+                } else {
+                    self.refresh_irq_event(0);
                 }
             }
 
@@ -2550,12 +2597,20 @@ impl Bus {
             0x0400_01B0 => self.cart_slot.write_key2_seed0(0, u64::from(val), 0xFFFF_FFFF),
             0x0400_01B4 => self.cart_slot.write_key2_seed1(0, u64::from(val), 0xFFFF_FFFF),
 
-            0x0400_0208 => self.ime[0] = val & 1,
-            0x0400_0210 => self.ie[0] = val,
+            0x0400_0208 => {
+                self.ime[0] = val & 1;
+                self.refresh_irq_event(0);
+            }
+            0x0400_0210 => {
+                self.ie[0] = val;
+                self.refresh_irq_event(0);
+            }
             0x0400_0214 => {
                 self.if_reg[0] &= !val;
                 if self.gpu.gpu3d.fifo_irq_state() {
                     self.set_irq(0, IRQ_GXFIFO);
+                } else {
+                    self.refresh_irq_event(0);
                 }
             }
 
@@ -2908,7 +2963,10 @@ impl Bus {
                 }
             }
 
-            0x0400_0208 => self.ime[1] = u32::from(val & 1),
+            0x0400_0208 => {
+                self.ime[1] = u32::from(val & 1);
+                self.refresh_irq_event(1);
+            }
 
             0x0400_0300 => {
                 if pc < 0x4000 && (self.post_flag7 & 1) == 0 {
@@ -2917,7 +2975,7 @@ impl Bus {
             }
             0x0400_0301 => match val & 0xC0 {
                 0x40 => self.running = false,
-                0x80 => self.halt_req[1] = 1,
+                0x80 => self.set_halt_req(1, 1),
                 0xC0 => self.enter_sleep_mode(),
                 _ => {}
             },
@@ -3052,11 +3110,26 @@ impl Bus {
                 }
             }
 
-            0x0400_0208 => self.ime[1] = u32::from(val & 1),
-            0x0400_0210 => self.ie[1] = (self.ie[1] & 0xFFFF_0000) | u32::from(val),
-            0x0400_0212 => self.ie[1] = (self.ie[1] & 0x0000_FFFF) | (u32::from(val) << 16),
-            0x0400_0214 => self.if_reg[1] &= !u32::from(val),
-            0x0400_0216 => self.if_reg[1] &= !(u32::from(val) << 16),
+            0x0400_0208 => {
+                self.ime[1] = u32::from(val & 1);
+                self.refresh_irq_event(1);
+            }
+            0x0400_0210 => {
+                self.ie[1] = (self.ie[1] & 0xFFFF_0000) | u32::from(val);
+                self.refresh_irq_event(1);
+            }
+            0x0400_0212 => {
+                self.ie[1] = (self.ie[1] & 0x0000_FFFF) | (u32::from(val) << 16);
+                self.refresh_irq_event(1);
+            }
+            0x0400_0214 => {
+                self.if_reg[1] &= !u32::from(val);
+                self.refresh_irq_event(1);
+            }
+            0x0400_0216 => {
+                self.if_reg[1] &= !(u32::from(val) << 16);
+                self.refresh_irq_event(1);
+            }
 
             0x0400_0300 => {
                 if pc < 0x4000 && (self.post_flag7 & 1) == 0 {
@@ -3179,9 +3252,18 @@ impl Bus {
                 }
             }
 
-            0x0400_0208 => self.ime[1] = val & 1,
-            0x0400_0210 => self.ie[1] = val,
-            0x0400_0214 => self.if_reg[1] &= !val,
+            0x0400_0208 => {
+                self.ime[1] = val & 1;
+                self.refresh_irq_event(1);
+            }
+            0x0400_0210 => {
+                self.ie[1] = val;
+                self.refresh_irq_event(1);
+            }
+            0x0400_0214 => {
+                self.if_reg[1] &= !val;
+                self.refresh_irq_event(1);
+            }
 
             0x0400_0304 => {
                 let v16 = (val & 0xFFFF) as u16;
@@ -3950,6 +4032,7 @@ impl ArmBus for Bus {
         let v = self.halt_req[cpu];
         if v != 0 {
             self.halt_req[cpu] = 0;
+            self.cpu_event_mask[cpu] &= !2;
         }
         v
     }
@@ -3971,5 +4054,82 @@ impl ArmBus for Bus {
 
     fn stop_bad_exception_region(&mut self) {
         self.running = false;
+    }
+
+    #[inline(always)]
+    fn cpu_event_mask(&self, cpu: usize) -> u8 {
+        self.cpu_event_mask[cpu]
+    }
+
+    #[inline(always)]
+    fn clear_target_event(&mut self, cpu: usize) {
+        self.cpu_event_mask[cpu] &= !4;
+    }
+
+    #[inline(always)]
+    fn arm7_code_read16(&mut self, mut addr: u32) -> u16 {
+        addr &= !1;
+        let rgn = addr & 0xFF00_0000;
+        if rgn == 0x0300_0000 {
+            if (addr & 0x0080_0000) != 0 || self.swram7_mask == 0 {
+                return read_u16_pow2(&self.arm7_wram, addr);
+            }
+            let off =
+                (self.swram7_base + ((addr as usize) & self.swram7_mask)) & (SHARED_WRAM_SIZE - 2);
+            return u16::from_le_bytes([self.shared_wram[off], self.shared_wram[off + 1]]);
+        }
+        if addr < 0x0000_4000 {
+            return read_u16_pow2(&self.arm7_bios, addr);
+        }
+        if rgn == 0x0200_0000 {
+            return read_u16_pow2(&self.main_ram, addr);
+        }
+        self.arm7_read16_slow(addr, addr)
+    }
+
+    #[inline(always)]
+    fn arm7_code_read32(&mut self, mut addr: u32) -> u32 {
+        addr &= !3;
+        let rgn = addr & 0xFF00_0000;
+        if rgn == 0x0300_0000 {
+            if (addr & 0x0080_0000) != 0 || self.swram7_mask == 0 {
+                return read_u32_pow2(&self.arm7_wram, addr);
+            }
+            let off =
+                (self.swram7_base + ((addr as usize) & self.swram7_mask)) & (SHARED_WRAM_SIZE - 4);
+            return u32::from_le_bytes([
+                self.shared_wram[off],
+                self.shared_wram[off + 1],
+                self.shared_wram[off + 2],
+                self.shared_wram[off + 3],
+            ]);
+        }
+        if addr < 0x0000_4000 {
+            return read_u32_pow2(&self.arm7_bios, addr);
+        }
+        if rgn == 0x0200_0000 {
+            return read_u32_pow2(&self.main_ram, addr);
+        }
+        self.arm7_read32_slow(addr, addr)
+    }
+
+    #[inline(always)]
+    fn main_ram(&self) -> Option<&[u8; 0x40_0000]> {
+        Some(&self.main_ram)
+    }
+
+    #[inline(always)]
+    fn main_ram_mut(&mut self) -> Option<&mut [u8; 0x40_0000]> {
+        Some(&mut self.main_ram)
+    }
+
+    #[inline(always)]
+    fn arm7_wram(&self) -> Option<&[u8; 0x1_0000]> {
+        Some(&self.arm7_wram)
+    }
+
+    #[inline(always)]
+    fn arm7_wram_mut(&mut self) -> Option<&mut [u8; 0x1_0000]> {
+        Some(&mut self.arm7_wram)
     }
 }

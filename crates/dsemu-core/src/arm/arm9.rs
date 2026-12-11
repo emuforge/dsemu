@@ -85,6 +85,28 @@ fn write_u32_pow2<const N: usize>(buf: &mut [u8; N], addr: u32, val: u32) {
     buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
 }
 
+#[inline(always)]
+fn arm9_seq_cycles(addr: u32, itcm_size: u32, rcc: i32) -> i32 {
+    if addr < itcm_size {
+        1
+    } else if rcc == 0xFF {
+        1 + (i32::from((addr & 0x1F) == 0) << 1)
+    } else {
+        rcc
+    }
+}
+
+#[inline(always)]
+fn arm9_branch_cycles(addr: u32, itcm_size: u32, rcc: i32) -> i32 {
+    if addr < itcm_size {
+        1
+    } else if rcc == 0xFF {
+        CODE_CACHE_TIMING
+    } else {
+        rcc
+    }
+}
+
 impl Arm9 {
     /// Creates a new ARM946E-S processor (call `reset` with a bus before running).
     #[must_use]
@@ -415,6 +437,34 @@ impl Arm9 {
         self.jump_to(bus, vec, false);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn handle_events<B: ArmBus>(&mut self, bus: &mut B, ts: &mut u64, target: &mut u64) -> bool {
+        let hreq = bus.take_halt_req(0);
+        if (hreq | self.state.halted) != 0 {
+            if hreq != 0 {
+                self.state.halt(hreq);
+            }
+            if self.state.halted != 0 {
+                *target = bus.cpu_target(0);
+                if self.state.halted == 1 && *ts < *target {
+                    *ts = *target;
+                    bus.set_cpu_timestamp(0, *ts);
+                }
+                return true;
+            }
+        }
+        if bus.irq_pending(0) {
+            self.trigger_irq(bus);
+        }
+        bus.clear_target_event(0);
+        *target = bus.cpu_target(0);
+        *ts = ts.wrapping_add(self.state.cycles as i64 as u64);
+        bus.set_cpu_timestamp(0, *ts);
+        self.state.cycles = 0;
+        false
+    }
+
     /// Executes ARM9 instructions until `bus.cpu_timestamp(0) >= bus.cpu_target(0)` or halted.
     pub fn execute<B: ArmBus>(&mut self, bus: &mut B) {
         let pending_halt = bus.take_halt_req(0);
@@ -437,59 +487,178 @@ impl Arm9 {
             }
         }
 
-        while bus.cpu_timestamp(0) < bus.cpu_target(0) {
-            if (self.state.cpsr & 0x20) != 0 {
-                // THUMB
-                self.state.r[15] = self.state.r[15].wrapping_add(2);
-                self.state.cur_instr = self.state.next_instr[0];
-                self.state.next_instr[0] = self.state.next_instr[1];
-                if (self.state.r[15] & 0x2) != 0 {
-                    self.state.next_instr[1] >>= 16;
-                    self.state.code_cycles = 0;
+        let mut ts = bus.cpu_timestamp(0);
+        let mut target = bus.cpu_target(0);
+
+        while ts < target {
+            if self.state.thumb {
+                // THUMB (lazy pipeline)
+                let cur_pc = self.state.r[15].wrapping_sub(2);
+                let pf = cur_pc.wrapping_add(4);
+                self.state.r[15] = pf;
+                let instr = if cur_pc < self.itcm_size {
+                    u32::from(read_u16_pow2(&self.itcm, cur_pc))
                 } else {
-                    let pc = self.state.r[15];
-                    self.state.next_instr[1] = self.code_read32(bus, pc, false);
+                    u32::from(bus.arm9_read16(cur_pc))
+                };
+                self.state.cur_instr = instr;
+                self.state.code_cycles = if (pf & 0x2) != 0 {
+                    0
+                } else {
+                    arm9_seq_cycles(pf, self.itcm_size, self.region_code_cycles)
+                };
+                let top5 = instr >> 11;
+                if top5 == 28 {
+                    let offset = (((instr & 0x7FF) << 21) as i32) >> 20;
+                    self.jump_to(bus, pf.wrapping_add(offset as u32).wrapping_add(1), false);
+                } else if (top5 & 0x1E) == 26 && ((instr >> 8) & 0xF) < 14 {
+                    if self.state.check_condition((instr >> 8) & 0xF) {
+                        let offset = ((instr << 24) as i32) >> 23;
+                        self.jump_to(bus, pf.wrapping_add(offset as u32).wrapping_add(1), false);
+                    } else {
+                        self.add_cycles_c(bus);
+                    }
+                } else {
+                    decode::exec_thumb(self, bus, (instr >> 6) & 0x3FF);
                 }
-
-                let icode = (self.state.cur_instr >> 6) & 0x3FF;
-                decode::exec_thumb(self, bus, icode);
             } else {
-                // ARM
-                self.state.r[15] = self.state.r[15].wrapping_add(4);
-                self.state.cur_instr = self.state.next_instr[0];
-                self.state.next_instr[0] = self.state.next_instr[1];
-                let pc = self.state.r[15];
-                self.state.next_instr[1] = self.code_read32(bus, pc, false);
+                // ARM (lazy pipeline)
+                let cur_pc = self.state.r[15].wrapping_sub(4);
+                let pf = cur_pc.wrapping_add(8);
+                self.state.r[15] = pf;
+                let instr = if cur_pc < self.itcm_size {
+                    read_u32_pow2(&self.itcm, cur_pc)
+                } else {
+                    bus.arm9_read32(cur_pc)
+                };
+                self.state.cur_instr = instr;
+                let seq_c = arm9_seq_cycles(pf, self.itcm_size, self.region_code_cycles);
+                self.state.code_cycles = seq_c;
 
-                let instr = self.state.cur_instr;
-                if self.state.check_condition(instr >> 28) {
-                    let icode = ((instr >> 4) & 0xF) | ((instr >> 16) & 0xFF0);
-                    decode::exec_arm(self, bus, icode);
+                if (instr & 0xF000_0000) == 0xE000_0000 || self.state.check_condition(instr >> 28) {
+                    match (instr >> 25) & 7 {
+                        5 => {
+                            if (instr & 0x0100_0000) != 0 {
+                                self.state.r[14] = pf.wrapping_sub(4);
+                            }
+                            let offset = ((instr << 8) as i32) >> 6;
+                            self.jump_to(bus, pf.wrapping_add(offset as u32), false);
+                        }
+                        2 if (instr & 0x01E0_0000) == 0x0180_0000
+                            && ((instr >> 12) & 0xF) != 15 =>
+                        {
+                            let rd = ((instr >> 12) & 0xF) as usize;
+                            let rn = ((instr >> 16) & 0xF) as usize;
+                            let addr = self.state.r[rn].wrapping_add(instr & 0xFFF);
+                            if (instr & (1 << 20)) != 0 {
+                                let raw = self.data_read32(bus, addr);
+                                self.add_cycles_cdi(bus);
+                                self.state.r[rd] = raw.rotate_right((addr & 3) << 3);
+                            } else {
+                                let val = self.state.r[rd];
+                                self.data_write32(bus, addr, val);
+                                self.add_cycles_cd(bus);
+                            }
+                        }
+                        1 => {
+                            let op5 = (instr >> 20) & 0x1F;
+                            let rd = ((instr >> 12) & 0xF) as usize;
+                            let rot = (instr >> 7) & 0x1E;
+                            let imm = (instr & 0xFF).rotate_right(rot);
+                            match op5 {
+                                0x1A if rd != 15 => {
+                                    // MOV Rd, #imm
+                                    self.state.r[rd] = imm;
+                                    self.state.cycles += seq_c;
+                                }
+                                0x08 if rd != 15 => {
+                                    // ADD Rd, Rn, #imm
+                                    let rn = ((instr >> 16) & 0xF) as usize;
+                                    self.state.r[rd] = self.state.r[rn].wrapping_add(imm);
+                                    self.state.cycles += seq_c;
+                                }
+                                0x04 if rd != 15 => {
+                                    // SUB Rd, Rn, #imm
+                                    let rn = ((instr >> 16) & 0xF) as usize;
+                                    self.state.r[rd] = self.state.r[rn].wrapping_sub(imm);
+                                    self.state.cycles += seq_c;
+                                }
+                                0x05 if rd != 15 => {
+                                    // SUBS Rd, Rn, #imm
+                                    let rn = ((instr >> 16) & 0xF) as usize;
+                                    let a = self.state.r[rn];
+                                    let r = a.wrapping_sub(imm);
+                                    let ov = ((a ^ imm) & (a ^ r) & 0x8000_0000) != 0;
+                                    self.state.set_nzcv(
+                                        (r & 0x8000_0000) != 0,
+                                        r == 0,
+                                        a >= imm,
+                                        ov,
+                                    );
+                                    self.state.r[rd] = r;
+                                    self.state.cycles += seq_c;
+                                }
+                                0x15 => {
+                                    // CMP Rn, #imm
+                                    let rn = ((instr >> 16) & 0xF) as usize;
+                                    let a = self.state.r[rn];
+                                    let r = a.wrapping_sub(imm);
+                                    let ov = ((a ^ imm) & (a ^ r) & 0x8000_0000) != 0;
+                                    self.state.set_nzcv(
+                                        (r & 0x8000_0000) != 0,
+                                        r == 0,
+                                        a >= imm,
+                                        ov,
+                                    );
+                                    self.state.cycles += seq_c;
+                                }
+                                0x01 if rd != 15 => {
+                                    // ANDS Rd, Rn, #imm
+                                    let rn = ((instr >> 16) & 0xF) as usize;
+                                    let r = self.state.r[rn] & imm;
+                                    if rot != 0 {
+                                        self.state.set_c((imm & 0x8000_0000) != 0);
+                                    }
+                                    self.state.set_nz((r & 0x8000_0000) != 0, r == 0);
+                                    self.state.r[rd] = r;
+                                    self.state.cycles += seq_c;
+                                }
+                                0x11 => {
+                                    // TST Rn, #imm
+                                    let rn = ((instr >> 16) & 0xF) as usize;
+                                    let r = self.state.r[rn] & imm;
+                                    if rot != 0 {
+                                        self.state.set_c((imm & 0x8000_0000) != 0);
+                                    }
+                                    self.state.set_nz((r & 0x8000_0000) != 0, r == 0);
+                                    self.state.cycles += seq_c;
+                                }
+                                _ => {
+                                    let icode = ((instr >> 4) & 0xF) | ((instr >> 16) & 0xFF0);
+                                    decode::exec_arm(self, bus, icode);
+                                }
+                            }
+                        }
+                        _ => {
+                            let icode = ((instr >> 4) & 0xF) | ((instr >> 16) & 0xFF0);
+                            decode::exec_arm(self, bus, icode);
+                        }
+                    }
                 } else if (instr & 0xFE00_0000) == 0xFA00_0000 {
                     branch::a_blx_imm(self, bus);
                 } else {
-                    self.add_cycles_c(bus);
+                    self.state.cycles += seq_c;
                 }
             }
 
-            let hreq = bus.take_halt_req(0);
-            if (hreq | self.state.halted) != 0 {
-                if hreq != 0 {
-                    self.state.halt(hreq);
-                }
-                if self.state.halted != 0 {
-                    if self.state.halted == 1 && bus.cpu_timestamp(0) < bus.cpu_target(0) {
-                        let target = bus.cpu_target(0);
-                        bus.set_cpu_timestamp(0, target);
-                    }
+            if (bus.cpu_event_mask(0) | self.state.halted) != 0 {
+                if self.handle_events(bus, &mut ts, &mut target) {
                     break;
                 }
-            }
-            if bus.irq_pending(0) {
-                self.trigger_irq(bus);
+                continue;
             }
 
-            let ts = bus.cpu_timestamp(0).wrapping_add(self.state.cycles as i64 as u64);
+            ts = ts.wrapping_add(self.state.cycles as i64 as u64);
             bus.set_cpu_timestamp(0, ts);
             self.state.cycles = 0;
         }
@@ -554,6 +723,7 @@ impl ArmCore for Arm9 {
         }
     }
 
+    #[inline(always)]
     fn jump_to<B: ArmBus>(&mut self, bus: &mut B, mut addr: u32, restore_cpsr: bool) {
         if restore_cpsr {
             self.restore_cpsr();
@@ -565,31 +735,34 @@ impl ArmCore for Arm9 {
         }
 
         let timing_entry = self.mem_timings[(addr >> 12) as usize];
-        self.region_code_cycles = i32::from(timing_entry[0]);
+        let rcc = i32::from(timing_entry[0]);
+        self.region_code_cycles = rcc;
+        let itcm_size = self.itcm_size;
 
         if (addr & 1) != 0 {
             addr &= !1;
             self.state.r[15] = addr.wrapping_add(2);
             if (addr & 2) != 0 {
-                self.state.next_instr[0] = self.code_read32(bus, addr.wrapping_sub(2), true) >> 16;
-                self.state.cycles += self.state.code_cycles;
-                self.state.next_instr[1] = self.code_read32(bus, addr.wrapping_add(2), false);
-                self.state.cycles += self.state.code_cycles;
+                let c0 = arm9_branch_cycles(addr.wrapping_sub(2), itcm_size, rcc);
+                let c1 = arm9_seq_cycles(addr.wrapping_add(2), itcm_size, rcc);
+                self.state.code_cycles = c1;
+                self.state.cycles += c0 + c1;
             } else {
-                let w = self.code_read32(bus, addr, true);
-                self.state.next_instr[0] = w;
-                self.state.next_instr[1] = w >> 16;
-                self.state.cycles += self.state.code_cycles;
+                let c0 = arm9_branch_cycles(addr, itcm_size, rcc);
+                self.state.code_cycles = c0;
+                self.state.cycles += c0;
             }
             self.state.cpsr |= 0x20;
+            self.state.thumb = true;
         } else {
             addr &= !3;
             self.state.r[15] = addr.wrapping_add(4);
-            self.state.next_instr[0] = self.code_read32(bus, addr, true);
-            self.state.cycles += self.state.code_cycles;
-            self.state.next_instr[1] = self.code_read32(bus, addr.wrapping_add(4), false);
-            self.state.cycles += self.state.code_cycles;
+            let c0 = arm9_branch_cycles(addr, itcm_size, rcc);
+            let c1 = arm9_seq_cycles(addr.wrapping_add(4), itcm_size, rcc);
+            self.state.code_cycles = c1;
+            self.state.cycles += c0 + c1;
             self.state.cpsr &= !0x20;
+            self.state.thumb = false;
         }
 
         if (timing_entry[3] & 0x80) == 0 {
@@ -787,6 +960,95 @@ impl ArmCore for Arm9 {
         let num_c = if (self.state.r[15] & 2) != 0 { 0 } else { self.state.code_cycles };
         let num_d = self.state.data_cycles;
         self.state.cycles += (num_c + num_d - 6).max(num_c.max(num_d));
+    }
+
+    #[inline(always)]
+    fn try_burst_read32<B: ArmBus>(&mut self, bus: &mut B, addr: u32, mut mask: u32) -> bool {
+        let count = mask.count_ones();
+        let start = addr & !3;
+        let end = start.wrapping_add((count - 1) << 2);
+        if (start ^ end) >= 0x1000 || start < self.itcm_size {
+            return false;
+        }
+        let t = self.mem_timings[(start >> 12) as usize];
+        if (t[1] & 0x80) == 0 {
+            return false;
+        }
+        if (start & self.dtcm_mask) == self.dtcm_base {
+            self.state.data_region = addr;
+            self.state.data_cycles = count as i32;
+            let mut cur = start;
+            while mask != 0 {
+                let reg = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                self.state.r[reg] = read_u32_pow2(&self.dtcm, cur);
+                cur = cur.wrapping_add(4);
+            }
+            return true;
+        }
+        if (start & 0xFF00_0000) == 0x0200_0000 {
+            let Some(mram) = bus.main_ram() else {
+                return false;
+            };
+            self.state.data_region = addr;
+            self.state.data_cycles =
+                i32::from(t[2] & 0x7F) + (count as i32 - 1) * i32::from(t[3] & 0x7F);
+            let mut cur = start;
+            while mask != 0 {
+                let reg = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let off = (cur as usize) & 0x003F_FFFC;
+                self.state.r[reg] =
+                    u32::from_le_bytes([mram[off], mram[off + 1], mram[off + 2], mram[off + 3]]);
+                cur = cur.wrapping_add(4);
+            }
+            return true;
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn try_burst_write32<B: ArmBus>(&mut self, bus: &mut B, addr: u32, mut mask: u32) -> bool {
+        let count = mask.count_ones();
+        let start = addr & !3;
+        let end = start.wrapping_add((count - 1) << 2);
+        if (start ^ end) >= 0x1000 || start < self.itcm_size {
+            return false;
+        }
+        let t = self.mem_timings[(start >> 12) as usize];
+        if (t[2] & 0x80) == 0 {
+            return false;
+        }
+        if (start & self.dtcm_mask) == self.dtcm_base {
+            self.state.data_region = addr;
+            self.state.data_cycles = count as i32;
+            let mut cur = start;
+            while mask != 0 {
+                let reg = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                write_u32_pow2(&mut self.dtcm, cur, self.state.r[reg]);
+                cur = cur.wrapping_add(4);
+            }
+            return true;
+        }
+        if (start & 0xFF00_0000) == 0x0200_0000 {
+            let Some(mram) = bus.main_ram_mut() else {
+                return false;
+            };
+            self.state.data_region = addr;
+            self.state.data_cycles =
+                i32::from(t[2] & 0x7F) + (count as i32 - 1) * i32::from(t[3] & 0x7F);
+            let mut cur = start;
+            while mask != 0 {
+                let reg = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let off = (cur as usize) & 0x003F_FFFC;
+                mram[off..off + 4].copy_from_slice(&self.state.r[reg].to_le_bytes());
+                cur = cur.wrapping_add(4);
+            }
+            return true;
+        }
+        false
     }
 
     fn cp15_write<B: ArmBus>(&mut self, bus: &B, id: u32, mut val: u32) {

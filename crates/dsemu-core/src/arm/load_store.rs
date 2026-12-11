@@ -297,27 +297,33 @@ pub fn a_ldm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
 
     let mut mask = instr & 0x7FFF;
     if mask != 0 {
-        let i = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        if preinc {
-            base = base.wrapping_add(4);
-        }
-        let v = cpu.data_read32(bus, base);
-        cpu.state_mut().r[i] = v;
-        first = false;
-        if !preinc {
-            base = base.wrapping_add(4);
-        }
-        while mask != 0 {
+        let start_addr = if preinc { base.wrapping_add(4) } else { base };
+        if cpu.try_burst_read32(bus, start_addr, mask) {
+            base = base.wrapping_add(4 * mask.count_ones());
+            first = false;
+        } else {
             let i = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             if preinc {
                 base = base.wrapping_add(4);
             }
-            let v = cpu.data_read32_s(bus, base);
+            let v = cpu.data_read32(bus, base);
             cpu.state_mut().r[i] = v;
+            first = false;
             if !preinc {
                 base = base.wrapping_add(4);
+            }
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if preinc {
+                    base = base.wrapping_add(4);
+                }
+                let v = cpu.data_read32_s(bus, base);
+                cpu.state_mut().r[i] = v;
+                if !preinc {
+                    base = base.wrapping_add(4);
+                }
             }
         }
     }
@@ -396,30 +402,36 @@ pub fn a_stm<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
 
     let mut mask = instr & 0xFFFF;
     if mask != 0 {
-        let i = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        if preinc {
-            base = base.wrapping_add(4);
-        }
-        let val = if i == baseid && !is_banked { oldbase } else { cpu.state().r[i] };
-        cpu.data_write32(bus, base, val);
-        if !preinc {
-            base = base.wrapping_add(4);
-        }
-        while mask != 0 {
+        let fast_stm = !is_s && (mask & ((1 << baseid) | (1 << 15))) == 0;
+        let start_addr = if preinc { base.wrapping_add(4) } else { base };
+        if fast_stm && cpu.try_burst_write32(bus, start_addr, mask) {
+            base = base.wrapping_add(4 * mask.count_ones());
+        } else {
             let i = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             if preinc {
                 base = base.wrapping_add(4);
             }
-            let val = if i == baseid && !is_banked {
-                if cpu.is_arm9() { oldbase } else { base }
-            } else {
-                cpu.state().r[i]
-            };
-            cpu.data_write32_s(bus, base, val);
+            let val = if i == baseid && !is_banked { oldbase } else { cpu.state().r[i] };
+            cpu.data_write32(bus, base, val);
             if !preinc {
                 base = base.wrapping_add(4);
+            }
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if preinc {
+                    base = base.wrapping_add(4);
+                }
+                let val = if i == baseid && !is_banked {
+                    if cpu.is_arm9() { oldbase } else { base }
+                } else {
+                    cpu.state().r[i]
+                };
+                cpu.data_write32_s(bus, base, val);
+                if !preinc {
+                    base = base.wrapping_add(4);
+                }
             }
         }
     }
@@ -604,6 +616,11 @@ pub fn t_push<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
     let nregs = (instr & 0x1FF).count_ones();
     let mut base = cpu.state().r[13].wrapping_sub(nregs << 2);
     cpu.state_mut().r[13] = base;
+    let rlist = (instr & 0xFF) | ((instr & 0x100) << 6);
+    if rlist != 0 && cpu.try_burst_write32(bus, base, rlist) {
+        cpu.add_cycles_cd(bus);
+        return;
+    }
     let mut first = true;
 
     let mut mask = instr & 0xFF;
@@ -641,18 +658,23 @@ pub fn t_pop<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
 
     let mut mask = instr & 0xFF;
     if mask != 0 {
-        let i = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let val = cpu.data_read32(bus, base);
-        cpu.state_mut().r[i] = val;
-        first = false;
-        base = base.wrapping_add(4);
-        while mask != 0 {
+        if cpu.try_burst_read32(bus, base, mask) {
+            base = base.wrapping_add(4 * mask.count_ones());
+            first = false;
+        } else {
             let i = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let val = cpu.data_read32_s(bus, base);
+            let val = cpu.data_read32(bus, base);
             cpu.state_mut().r[i] = val;
+            first = false;
             base = base.wrapping_add(4);
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let val = cpu.data_read32_s(bus, base);
+                cpu.state_mut().r[i] = val;
+                base = base.wrapping_add(4);
+            }
         }
     }
     if (instr & (1 << 8)) != 0 {
@@ -675,17 +697,21 @@ pub fn t_stmia<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
 
     let mut mask = instr & 0xFF;
     if mask != 0 {
-        let i = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let val = cpu.state().r[i];
-        cpu.data_write32(bus, base, val);
-        base = base.wrapping_add(4);
-        while mask != 0 {
+        if cpu.try_burst_write32(bus, base, mask) {
+            base = base.wrapping_add(4 * mask.count_ones());
+        } else {
             let i = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let val = cpu.state().r[i];
-            cpu.data_write32_s(bus, base, val);
+            cpu.data_write32(bus, base, val);
             base = base.wrapping_add(4);
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let val = cpu.state().r[i];
+                cpu.data_write32_s(bus, base, val);
+                base = base.wrapping_add(4);
+            }
         }
     }
     cpu.state_mut().r[rb] = base;
@@ -700,17 +726,21 @@ pub fn t_ldmia<C: ArmCore, B: ArmBus>(cpu: &mut C, bus: &mut B) {
 
     let mut mask = instr & 0xFF;
     if mask != 0 {
-        let i = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let val = cpu.data_read32(bus, base);
-        cpu.state_mut().r[i] = val;
-        base = base.wrapping_add(4);
-        while mask != 0 {
+        if cpu.try_burst_read32(bus, base, mask) {
+            base = base.wrapping_add(4 * mask.count_ones());
+        } else {
             let i = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let val = cpu.data_read32_s(bus, base);
+            let val = cpu.data_read32(bus, base);
             cpu.state_mut().r[i] = val;
             base = base.wrapping_add(4);
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let val = cpu.data_read32_s(bus, base);
+                cpu.state_mut().r[i] = val;
+                base = base.wrapping_add(4);
+            }
         }
     }
     if (instr & (1 << rb)) == 0 {

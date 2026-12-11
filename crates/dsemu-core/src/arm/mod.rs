@@ -89,6 +89,52 @@ pub trait ArmBus {
 
     /// Called if ARM9 hits an unexecutable exception vector region.
     fn stop_bad_exception_region(&mut self);
+
+    /// Combined per-CPU event bitmask: bit 0 = IRQ pending, bit 1 = halt request, bit 2 = target changed.
+    #[inline(always)]
+    fn cpu_event_mask(&self, cpu: usize) -> u8 {
+        u8::from(self.irq_pending(cpu)) | 2 | 4
+    }
+
+    /// Clears the mid-slice target-changed flag (bit 2) in [`Self::cpu_event_mask`].
+    #[inline(always)]
+    fn clear_target_event(&mut self, _cpu: usize) {}
+
+    /// ARM7 16-bit instruction fetch (`pc == addr`, fast-paths WRAM, BIOS7, and Main RAM).
+    #[inline(always)]
+    fn arm7_code_read16(&mut self, addr: u32) -> u16 {
+        self.arm7_read16(addr, addr)
+    }
+
+    /// ARM7 32-bit instruction fetch (`pc == addr`, fast-paths WRAM, BIOS7, and Main RAM).
+    #[inline(always)]
+    fn arm7_code_read32(&mut self, addr: u32) -> u32 {
+        self.arm7_read32(addr, addr)
+    }
+
+    /// Optional direct view of 4 MB Main RAM for fast contiguous LDM/STM bursts.
+    #[inline(always)]
+    fn main_ram(&self) -> Option<&[u8; 0x40_0000]> {
+        None
+    }
+
+    /// Optional mutable view of 4 MB Main RAM for fast contiguous LDM/STM bursts.
+    #[inline(always)]
+    fn main_ram_mut(&mut self) -> Option<&mut [u8; 0x40_0000]> {
+        None
+    }
+
+    /// Optional direct view of 64 KB ARM7 WRAM for fast contiguous LDM/STM bursts.
+    #[inline(always)]
+    fn arm7_wram(&self) -> Option<&[u8; 0x1_0000]> {
+        None
+    }
+
+    /// Optional mutable view of 64 KB ARM7 WRAM for fast contiguous LDM/STM bursts.
+    #[inline(always)]
+    fn arm7_wram_mut(&mut self) -> Option<&mut [u8; 0x1_0000]> {
+        None
+    }
 }
 
 /// Core architectural state shared by ARM946E-S and ARM7TDMI.
@@ -128,6 +174,9 @@ pub struct ArmState {
     pub next_instr: [u32; 2],
     /// Exception vector base (`0xFFFF_0000` on ARM9, `0x0000_0000` on ARM7).
     pub exception_base: u32,
+    /// Cached Thumb-mode bit (`(cpsr & 0x20) != 0`), separated from `cpsr` to avoid
+    /// store-to-load forwarding stalls after flag-setting ALU instructions.
+    pub thumb: bool,
 }
 
 impl ArmState {
@@ -152,6 +201,7 @@ impl ArmState {
             cur_instr: 0,
             next_instr: [0; 2],
             exception_base: if num != 0 { 0x0000_0000 } else { 0xFFFF_0000 },
+            thumb: false,
         }
     }
 
@@ -161,6 +211,7 @@ impl ArmState {
         self.halted = 0;
         self.r = [0; 16];
         self.cpsr = 0x0000_00D3;
+        self.thumb = false;
         self.r_fiq = [0, 0, 0, 0, 0, 0, 0, 0x10];
         self.r_svc = [0, 0, 0x10];
         self.r_abt = [0, 0, 0x10];
@@ -364,6 +415,18 @@ pub trait ArmCore {
     fn add_cycles_cdi<B: ArmBus>(&mut self, bus: &B);
     /// Adds code + data instruction cycles (`STR`/`STM`).
     fn add_cycles_cd<B: ArmBus>(&mut self, bus: &B);
+
+    /// Fast contiguous aligned multi-word load for `LDM`/`POP` (returns `false` to use per-word path).
+    #[inline(always)]
+    fn try_burst_read32<B: ArmBus>(&mut self, _bus: &mut B, _addr: u32, _mask: u32) -> bool {
+        false
+    }
+
+    /// Fast contiguous aligned multi-word store for `STM`/`PUSH` (returns `false` to use per-word path).
+    #[inline(always)]
+    fn try_burst_write32<B: ArmBus>(&mut self, _bus: &mut B, _addr: u32, _mask: u32) -> bool {
+        false
+    }
 
     /// Writes a CP15 register (ARM9 only).
     fn cp15_write<B: ArmBus>(&mut self, _bus: &B, _id: u32, _val: u32) {}
