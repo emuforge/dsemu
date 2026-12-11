@@ -5,7 +5,11 @@
 use std::sync::OnceLock;
 
 use dsemu_core::Nds;
+#[cfg(not(target_family = "wasm"))]
+use dsemu_core::arm::CpuJitBackend;
 use dsemu_core::gpu::ScreenLayout;
+#[cfg(not(target_family = "wasm"))]
+use dsemu_core::gpu::hw::HwGraphicsBackend;
 use forge_app::screen::Screen;
 #[cfg(all(unix, not(target_family = "wasm")))]
 use forge_app::screen::{SharedBuffer, SharedPicture};
@@ -13,6 +17,8 @@ use forge_app::standalone::{
     Button, Console, Core, Emulator, Input, Opens, PLAYERS, Pointer, Setting, Start, Values,
 };
 
+#[cfg(not(target_family = "wasm"))]
+use dsemu_jit::DsemuJit;
 #[cfg(not(target_family = "wasm"))]
 use dsemu_vulkan::{TextureFilter, VulkanConfig, VulkanRenderer};
 
@@ -61,6 +67,7 @@ const SETTING_SCALE: usize = 2;
 const SETTING_AA: usize = 3;
 const SETTING_TEX_FILTER: usize = 4;
 const SETTING_GPU: usize = 5;
+const SETTING_CPU: usize = 6;
 
 const SCALES: [u32; 6] = [1, 2, 3, 4, 6, 8];
 
@@ -188,6 +195,19 @@ fn build_settings(gpu_names: &[String]) -> &'static [Setting] {
             excludes: "",
             per_game: false,
         },
+        Setting {
+            name: "cpu",
+            label: "CPU",
+            #[cfg(not(target_family = "wasm"))]
+            values: Values::Choice(&["Automatic", "JIT (Fast)", "Interpreter (Exact)"]),
+            #[cfg(target_family = "wasm")]
+            values: Values::Choice(&["Automatic", "Interpreter (Exact)"]),
+            default: 0,
+            at_reset: true,
+            on_controls: false,
+            excludes: "",
+            per_game: false,
+        },
     ];
     settings.leak()
 }
@@ -196,7 +216,8 @@ const HELP: &str = "\
 Keys: arrows or W A S D, X (A), Z (B), S/E (X), A/Q (Y), 1 (L), 2 (R), Enter (Start), Backspace (Select)
 Touchscreen: click and drag on the bottom screen (big or small in Hybrid layouts)
 Gamepad: D-pad or left stick, face buttons (A/B/X/Y), L1/R1 (L/R), Start, Select (Lid can be bound in Controls)
-GPU: Automatic uses a hardware Vulkan GPU when available and falls back to the CPU software renderer.";
+GPU: Automatic uses a hardware Vulkan GPU when available and falls back to the CPU software renderer.
+CPU: Automatic uses the native JIT when available and falls back to the interpreter on unsupported hosts (such as WebAssembly).";
 
 /// Returns the lazily initialized [`Emulator`] metadata with detected Vulkan devices.
 pub fn emulator() -> &'static Emulator {
@@ -266,6 +287,8 @@ struct Game {
     tex_filter: TextureFilter,
     #[cfg(not(target_family = "wasm"))]
     vulkan: Option<VulkanRenderer>,
+    #[cfg(not(target_family = "wasm"))]
+    jit: Option<DsemuJit>,
     #[cfg(all(unix, not(target_family = "wasm")))]
     sharing: SharingState,
 }
@@ -317,6 +340,23 @@ impl Game {
             }
         };
 
+        #[cfg(not(target_family = "wasm"))]
+        let jit = {
+            let cpu_choice = start.get(SETTING_CPU).copied().unwrap_or(0);
+            match cpu_choice {
+                // Automatic (0) or JIT (1): use Cranelift JIT when supported, else Interpreter.
+                0 | 1 => match DsemuJit::new() {
+                    Ok(j) => Some(j),
+                    Err(err) => {
+                        eprintln!("dsemu: JIT unavailable ({err}); using interpreter");
+                        None
+                    }
+                },
+                // Interpreter explicitly selected (2).
+                _ => None,
+            }
+        };
+
         Ok(Self {
             nds,
             data: game,
@@ -329,6 +369,8 @@ impl Game {
             tex_filter,
             #[cfg(not(target_family = "wasm"))]
             vulkan,
+            #[cfg(not(target_family = "wasm"))]
+            jit,
             #[cfg(all(unix, not(target_family = "wasm")))]
             sharing: SharingState::Unknown,
         })
@@ -369,17 +411,22 @@ impl Console for Game {
 
     fn about(&self) -> (&'static str, String) {
         #[cfg(not(target_family = "wasm"))]
-        if let Some(vk) = &self.vulkan {
-            return (
-                "Renderer",
-                format!(
-                    "{} (Vulkan {}x, {})",
-                    vk.device_info().name,
-                    self.render_scale,
-                    self.nds.save_label()
-                ),
-            );
+        {
+            let cpu_label = if self.jit.is_some() { "JIT" } else { "Interpreter" };
+            if let Some(vk) = &self.vulkan {
+                return (
+                    "Backend",
+                    format!(
+                        "{} (Vulkan {}x, {cpu_label}, {})",
+                        vk.device_info().name,
+                        self.render_scale,
+                        self.nds.save_label()
+                    ),
+                );
+            }
+            ("Backend", format!("Software ({cpu_label}, {})", self.nds.save_label()))
         }
+        #[cfg(target_family = "wasm")]
         ("Save", self.nds.save_label())
     }
 
@@ -405,14 +452,16 @@ impl Console for Game {
         self.nds.set_lid_closed(lid_closed);
 
         #[cfg(not(target_family = "wasm"))]
-        if let Some(vk) = self.vulkan.as_mut() {
-            self.nds.run_frame_with_hw(vk);
-            if let Some(err) = vk.take_error() {
+        {
+            let hw = self.vulkan.as_mut().map(|vk| vk as &mut dyn HwGraphicsBackend);
+            let jit = self.jit.as_mut().map(|j| j as &mut dyn CpuJitBackend);
+            self.nds.run_frame_with_backends(hw, jit);
+            if let Some(vk) = self.vulkan.as_mut()
+                && let Some(err) = vk.take_error()
+            {
                 eprintln!("dsemu: Vulkan frame error ({err}); falling back to CPU");
                 self.vulkan = None;
             }
-        } else {
-            self.nds.run_frame();
         }
         #[cfg(target_family = "wasm")]
         {
@@ -429,9 +478,13 @@ impl Console for Game {
     fn reset(&mut self) -> bool {
         self.nds.reset();
         #[cfg(not(target_family = "wasm"))]
-        if let Some(vk) = self.vulkan.as_mut() {
-            use dsemu_core::gpu::hw::HwGraphicsBackend;
-            vk.reset();
+        {
+            if let Some(vk) = self.vulkan.as_mut() {
+                vk.reset();
+            }
+            if let Some(jit) = self.jit.as_mut() {
+                jit.invalidate_all();
+            }
         }
         self.nds.setup_direct_boot().is_ok()
     }
@@ -440,19 +493,31 @@ impl Console for Game {
         #[cfg(not(target_family = "wasm"))]
         if let Some(vk) = self.vulkan.as_mut() {
             #[cfg(unix)]
-            {
+            if let Some(gl) = screen.sharing() {
                 if self.sharing == SharingState::Unknown {
                     let info = vk.device_info();
-                    let ok = vk.supports_sharing()
-                        && screen
-                            .sharing()
-                            .is_some_and(|s| s.accepts(info.device_uuid, info.driver_uuid));
+                    let ok = if !vk.supports_sharing() {
+                        eprintln!(
+                            "dsemu: Vulkan device '{}' does not support FD sharing",
+                            info.name
+                        );
+                        false
+                    } else {
+                        let same = gl.accepts(info.device_uuid, info.driver_uuid);
+                        if !same {
+                            eprintln!(
+                                "dsemu: Vulkan device '{}' UUID did not match OpenGL; using copy",
+                                info.name
+                            );
+                        }
+                        same
+                    };
                     self.sharing = if ok { SharingState::On } else { SharingState::Off };
                 }
                 if self.sharing == SharingState::On {
                     match vk.present_shared(self.layout, self.gap) {
                         Ok(shared) => {
-                            let import_ok = if !shared.new_buffers.is_empty() {
+                            let import_res = if !shared.new_buffers.is_empty() {
                                 let converted: Vec<SharedBuffer> = shared
                                     .new_buffers
                                     .into_iter()
@@ -466,26 +531,30 @@ impl Console for Game {
                                         released: b.released,
                                     })
                                     .collect();
-                                screen.share(converted).is_ok()
+                                screen.share(converted)
                             } else {
-                                true
+                                Ok(())
                             };
-                            if import_ok
-                                && screen
-                                    .shared(SharedPicture {
-                                        id: shared.id,
-                                        size: shared.size,
-                                        offset: shared.offset,
-                                        stride: shared.stride,
-                                    })
-                                    .is_ok()
-                            {
-                                return Ok(());
+                            match import_res.and_then(|()| {
+                                screen.shared(SharedPicture {
+                                    id: shared.id,
+                                    size: shared.size,
+                                    offset: shared.offset,
+                                    stride: shared.stride,
+                                })
+                            }) {
+                                Ok(()) => return Ok(()),
+                                Err(why) => {
+                                    eprintln!(
+                                        "dsemu: zero-copy share rejected ({why}); using copy"
+                                    );
+                                    vk.stop_sharing();
+                                    self.sharing = SharingState::Off;
+                                }
                             }
-                            vk.stop_sharing();
-                            self.sharing = SharingState::Off;
                         }
-                        Err(_) => {
+                        Err(why) => {
+                            eprintln!("dsemu: present_shared failed ({why}); using copy");
                             vk.stop_sharing();
                             self.sharing = SharingState::Off;
                         }
@@ -554,9 +623,13 @@ impl Console for Game {
     fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
         self.nds.load_state(state)?;
         #[cfg(not(target_family = "wasm"))]
-        if let Some(vk) = self.vulkan.as_mut() {
-            use dsemu_core::gpu::hw::HwGraphicsBackend;
-            vk.reset();
+        {
+            if let Some(vk) = self.vulkan.as_mut() {
+                vk.reset();
+            }
+            if let Some(jit) = self.jit.as_mut() {
+                jit.invalidate_all();
+            }
         }
         self.nds.clear_save_dirty();
         self.battery = self.nds.save_data().map(<[u8]>::to_vec);

@@ -21,4 +21,5 @@ forge-app.workspace = true
 dsemu-core = { path = "../../crates/dsemu-core" }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+dsemu-jit = { path = "../../crates/dsemu-jit" }
 dsemu-vulkan = { path = "../../crates/dsemu-vulkan" }

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use dsemu_core::Nds;
 use dsemu_core::gpu::{SCREEN_HEIGHT, SCREEN_WIDTH, ScreenLayout};
+use dsemu_jit::DsemuJit;
 use dsemu_vulkan::{TextureFilter, VulkanConfig, VulkanRenderer};
 
 fn fnv1a_bytes(data: &[u8]) -> u64 {
@@ -80,6 +81,22 @@ fn read_rom(path: &str) -> io::Result<Vec<u8>> {
         Ok(buf)
     } else {
         fs::read(path)
+    }
+}
+
+fn unwrap_state(file: &[u8]) -> Result<&[u8], String> {
+    if let Some(rest) = file.strip_prefix(b"EMUFORG\x01") {
+        if rest.len() < 16 || &rest[..4] != b"FILE" {
+            return Err("invalid EMUFORG state header".into());
+        }
+        let body_len = u64::from_le_bytes(rest[8..16].try_into().unwrap()) as usize;
+        let start = 16usize.checked_add(body_len).ok_or("state header overflow")?;
+        if start > rest.len() {
+            return Err("state header runs past EOF".into());
+        }
+        Ok(&rest[start..])
+    } else {
+        Ok(file)
     }
 }
 
@@ -291,6 +308,252 @@ fn main() {
                 write_ppm_rgba8(&format!("{prefix}_soft.ppm"), sw, sh, &soft_rgba)
                     .expect("write soft PPM");
                 write_ppm_rgba8(&format!("{prefix}_vk.ppm"), w, h, &vk_rgba).expect("write vk PPM");
+            }
+        }
+        "jit-compare" => {
+            let ppm_prefix = args.get(4).map(String::as_str);
+            let mut jit = DsemuJit::new().expect("create DsemuJit");
+            let mut nds_interp = Nds::new();
+            nds_interp.load_rom(&rom, None).expect("load NDS ROM (interp)");
+
+            let t0 = Instant::now();
+            for _ in 0..frames {
+                nds_interp.run_frame();
+            }
+            let interp_s = t0.elapsed().as_secs_f64();
+
+            let t1 = Instant::now();
+            for _ in 0..frames {
+                nds.run_frame_with_backends(None, Some(&mut jit));
+            }
+            let jit_s = t1.elapsed().as_secs_f64();
+
+            let (sw, sh) = ScreenLayout::Vertical.dimensions(0);
+            let mut interp_rgba = vec![0u8; (sw * sh * 4) as usize];
+            let mut jit_rgba = vec![0u8; (sw * sh * 4) as usize];
+            nds_interp.composite_rgba(ScreenLayout::Vertical, 0, &mut interp_rgba);
+            nds.composite_rgba(ScreenLayout::Vertical, 0, &mut jit_rgba);
+
+            let mut exact = 0usize;
+            let mut sum_abs = 0u64;
+            let mut max_diff = 0u8;
+            let total_px = (sw * sh) as usize;
+            for (a, b) in
+                interp_rgba.as_chunks::<4>().0.iter().zip(jit_rgba.as_chunks::<4>().0.iter())
+            {
+                let dr = a[0].abs_diff(b[0]);
+                let dg = a[1].abs_diff(b[1]);
+                let db = a[2].abs_diff(b[2]);
+                let m = dr.max(dg).max(db);
+                if m == 0 {
+                    exact += 1;
+                }
+                if m > max_diff {
+                    max_diff = m;
+                }
+                sum_abs += u64::from(dr) + u64::from(dg) + u64::from(db);
+            }
+            let mean = sum_abs as f64 / (total_px as f64 * 3.0);
+            let st = jit.stats();
+            println!(
+                "JIT parity @ frame {frames}: exact={exact}/{total_px} ({:.2}%), mean_diff={mean:.3}, max_diff={max_diff}",
+                100.0 * exact as f64 / total_px as f64
+            );
+            println!(
+                "  Speed: Interp {:.1} fps ({interp_s:.3}s) vs JIT {:.1} fps ({jit_s:.3}s) -> {:.2}x",
+                frames as f64 / interp_s,
+                frames as f64 / jit_s,
+                interp_s / jit_s
+            );
+            println!(
+                "  JIT stats: arm9_blocks={} arm7_blocks={} arm9_runs={} arm7_runs={} code_kb={}",
+                st.arm9_blocks_compiled,
+                st.arm7_blocks_compiled,
+                st.arm9_block_runs,
+                st.arm7_block_runs,
+                st.code_bytes / 1024
+            );
+            println!(
+                "  End PCs: Interp A9={:08X} A7={:08X} | JIT A9={:08X} A7={:08X}",
+                nds_interp.arm9.state.r[15],
+                nds_interp.arm7.state.r[15],
+                nds.arm9.state.r[15],
+                nds.arm7.state.r[15],
+            );
+            if let Some(prefix) = ppm_prefix {
+                write_ppm_rgba8(&format!("{prefix}_interp.ppm"), sw, sh, &interp_rgba)
+                    .expect("write interp PPM");
+                write_ppm_rgba8(&format!("{prefix}_jit.ppm"), sw, sh, &jit_rgba)
+                    .expect("write jit PPM");
+            }
+        }
+        "jit-bench" => {
+            let mode = args.get(4).map(String::as_str).unwrap_or("vk");
+            let scale: u32 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(2);
+            let layout = args.get(6).map(|s| parse_layout(s)).unwrap_or(ScreenLayout::Vertical);
+            let filter = args.get(7).map(|s| parse_filter(s)).unwrap_or(TextureFilter::Nearest);
+            let fxaa = args.get(8).is_some_and(|s| s == "fxaa");
+
+            let mut jit = DsemuJit::new().expect("create DsemuJit");
+            if mode == "vk" {
+                let devices = dsemu_vulkan::enumerate_devices().expect("enumerate Vulkan devices");
+                let best = dsemu_vulkan::best_hardware_device(&devices).map(|d| d.name.as_str());
+                let mut vk = VulkanRenderer::new(
+                    best,
+                    VulkanConfig { render_scale: scale, tex_filter: filter, fxaa },
+                )
+                .expect("open VulkanRenderer");
+                let dev_name = vk.device_info().name.clone();
+                let (out_w, out_h) = vk.output_dimensions(layout, 0);
+                let mut pixels = vec![0u8; (out_w * out_h * 4) as usize];
+
+                let start = Instant::now();
+                let mut steady_start = None;
+                let warmup = if frames > 300 { 300 } else { 0 };
+                for f in 0..frames {
+                    if f == warmup && warmup > 0 {
+                        steady_start = Some(Instant::now());
+                    }
+                    nds.run_frame_with_backends(Some(&mut vk), Some(&mut jit));
+                    vk.present_pixels(layout, 0, &mut pixels).expect("present_pixels");
+                }
+                let elapsed = start.elapsed().as_secs_f64();
+                let st = jit.stats();
+                let steady_msg = if let Some(ss) = steady_start {
+                    let se = ss.elapsed().as_secs_f64();
+                    format!(", steady={:.1} fps", (frames - warmup) as f64 / se)
+                } else {
+                    String::new()
+                };
+                println!(
+                    "JIT+Vulkan ({dev_name}, {scale}x, {out_w}x{out_h}, {filter:?}, fxaa={fxaa}): {frames} frames in {elapsed:.3}s ({:.1} fps{steady_msg}) [a9_blk={}, a7_blk={}, code={} KB]",
+                    frames as f64 / elapsed,
+                    st.arm9_blocks_compiled,
+                    st.arm7_blocks_compiled,
+                    st.code_bytes / 1024
+                );
+            } else {
+                let start = Instant::now();
+                let mut steady_start = None;
+                let warmup = if frames > 300 { 300 } else { 0 };
+                for f in 0..frames {
+                    if f == warmup && warmup > 0 {
+                        steady_start = Some(Instant::now());
+                    }
+                    nds.run_frame_with_backends(None, Some(&mut jit));
+                }
+                let elapsed = start.elapsed().as_secs_f64();
+                let st = jit.stats();
+                let steady_msg = if let Some(ss) = steady_start {
+                    let se = ss.elapsed().as_secs_f64();
+                    format!(", steady={:.1} fps", (frames - warmup) as f64 / se)
+                } else {
+                    String::new()
+                };
+                println!(
+                    "JIT+Soft: {frames} frames in {elapsed:.3}s ({:.1} fps{steady_msg}) [a9_blk={}, a7_blk={}, code={} KB]",
+                    frames as f64 / elapsed,
+                    st.arm9_blocks_compiled,
+                    st.arm7_blocks_compiled,
+                    st.code_bytes / 1024
+                );
+            }
+        }
+        "state-bench" => {
+            let state_path = args.get(4).expect("state path");
+            let gpu_mode = args.get(5).map(String::as_str).unwrap_or("vk");
+            let cpu_mode = args.get(6).map(String::as_str).unwrap_or("jit");
+            let input_mode = args.get(7).map(String::as_str).unwrap_or("hold-a");
+            let ppm_out = args.get(8).map(String::as_str);
+
+            let raw_state = fs::read(state_path).expect("read savestate");
+            let state = unwrap_state(&raw_state).expect("unwrap savestate");
+            nds.load_state(state).expect("load savestate");
+            let key_mask: u32 = if input_mode == "hold-a" { 0x0FFE } else { 0x0FFF };
+            nds.set_keys(key_mask);
+
+            let mut vk = if gpu_mode == "vk" {
+                let devices = dsemu_vulkan::enumerate_devices().expect("enumerate Vulkan devices");
+                let best = dsemu_vulkan::best_hardware_device(&devices).map(|d| d.name.as_str());
+                Some(
+                    VulkanRenderer::new(
+                        best,
+                        VulkanConfig {
+                            render_scale: 2,
+                            tex_filter: TextureFilter::Nearest,
+                            fxaa: false,
+                        },
+                    )
+                    .expect("open VulkanRenderer"),
+                )
+            } else {
+                None
+            };
+            let mut jit = if cpu_mode == "jit" {
+                Some(DsemuJit::new().expect("create DsemuJit"))
+            } else {
+                None
+            };
+
+            let warmup = if frames >= 600 {
+                frames / 2
+            } else if frames > 120 {
+                120
+            } else {
+                0
+            };
+            let start = Instant::now();
+            let mut steady_start = None;
+            let mut steady_start_blks = 0u64;
+            for f in 0..frames {
+                if f == warmup && warmup > 0 {
+                    steady_start = Some(Instant::now());
+                    if let Some(ref j) = jit {
+                        let st = j.stats();
+                        steady_start_blks = st.arm9_blocks_compiled + st.arm7_blocks_compiled;
+                    }
+                }
+                nds.set_keys(key_mask);
+                let hw = vk.as_mut().map(|v| v as &mut dyn dsemu_core::gpu::hw::HwGraphicsBackend);
+                let jb = jit.as_mut().map(|j| j as &mut dyn dsemu_core::arm::CpuJitBackend);
+                nds.run_frame_with_backends(hw, jb);
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            let steady_fps =
+                steady_start.map(|ss| (frames - warmup) as f64 / ss.elapsed().as_secs_f64());
+            let total_fps = frames as f64 / elapsed;
+            let est_cpu_pct = 60.0 / steady_fps.unwrap_or(total_fps) * 100.0;
+            let jit_info = if let Some(ref j) = jit {
+                let st = j.stats();
+                let steady_blks =
+                    (st.arm9_blocks_compiled + st.arm7_blocks_compiled) - steady_start_blks;
+                format!(
+                    " [a9_blk={}, a7_blk={}, steady_new_blk={}, inval={}, code={} KB]",
+                    st.arm9_blocks_compiled,
+                    st.arm7_blocks_compiled,
+                    steady_blks,
+                    st.blocks_invalidated,
+                    st.code_bytes / 1024
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "state-bench ({gpu_mode}+{cpu_mode}, {input_mode}): {frames} frames in {elapsed:.3}s ({total_fps:.1} fps, steady={:.1} fps, ~{est_cpu_pct:.1}% of 1 core @ 60fps){jit_info}",
+                steady_fps.unwrap_or(total_fps)
+            );
+            if let Some(p) = ppm_out {
+                if let Some(ref mut v) = vk {
+                    let (w, h) = v.output_dimensions(ScreenLayout::Vertical, 0);
+                    let mut px = vec![0u8; (w * h * 4) as usize];
+                    v.present_pixels(ScreenLayout::Vertical, 0, &mut px).expect("present_pixels");
+                    write_ppm_rgba8(p, w, h, &px).expect("write PPM");
+                } else {
+                    let (w, h) = ScreenLayout::Vertical.dimensions(0);
+                    let mut px = vec![0u8; (w * h * 4) as usize];
+                    nds.composite_rgba(ScreenLayout::Vertical, 0, &mut px);
+                    write_ppm_rgba8(p, w, h, &px).expect("write PPM");
+                }
             }
         }
         _ => {

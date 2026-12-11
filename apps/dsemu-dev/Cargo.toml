@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 dsemu-core = { path = "../../crates/dsemu-core" }
+dsemu-jit = { path = "../../crates/dsemu-jit" }
 dsemu-vulkan = { path = "../../crates/dsemu-vulkan" }
 
 [lints]

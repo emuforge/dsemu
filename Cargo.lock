@@ -657,6 +657,7 @@ name = "dsemu"
 version = "0.1.0"
 dependencies = [
  "dsemu-core",
+ "dsemu-jit",
  "dsemu-vulkan",
  "forge-app",
 ]
@@ -673,6 +674,7 @@ name = "dsemu-dev"
 version = "0.1.0"
 dependencies = [
  "dsemu-core",
+ "dsemu-jit",
  "dsemu-vulkan",
 ]
 
