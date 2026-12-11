@@ -1,7 +1,8 @@
-//! ARM7 SPI bus, generated NTR SPI firmware, power management IC, and touchscreen controller.
+//! ARM7 SPI bus, generated NTR SPI firmware, power management IC, and touchscreen/mic controller.
 //!
 //! Ported from melonDS `SPI.cpp` and `SPI_Firmware.cpp` (GPL-3.0-or-later).
-//! Microphone input (TSC channel `0x60`) returns centered silence (`0x800`).
+//! Microphone input (TSC channel `0x60`) returns centered silence (`0x800`) when idle and
+//! deterministic white noise when Blow Mic input is held.
 
 use crate::scheduler::{EventId, Scheduler};
 
@@ -469,8 +470,8 @@ impl PowerMan {
     }
 }
 
-/// SPI device 2: Touchscreen controller (with silent microphone stub).
-#[derive(Clone, Debug, Default)]
+/// SPI device 2: Touchscreen controller and microphone ADC.
+#[derive(Clone, Debug)]
 pub struct Tsc {
     pub(crate) hold: bool,
     pub(crate) data_pos: u32,
@@ -479,10 +480,31 @@ pub struct Tsc {
     pub(crate) conv_result: u16,
     pub(crate) touch_x: u16,
     pub(crate) touch_y: u16,
+    pub(crate) mic_blow: bool,
+    pub(crate) mic_lfsr: u32,
+}
+
+impl Default for Tsc {
+    fn default() -> Self {
+        Self {
+            hold: false,
+            data_pos: 0,
+            data: 0,
+            control_byte: 0,
+            conv_result: 0,
+            touch_x: 0,
+            touch_y: 0xFFF,
+            mic_blow: false,
+            mic_lfsr: Self::DEFAULT_MIC_LFSR,
+        }
+    }
 }
 
 impl Tsc {
-    /// Resets touchscreen controller state with stylus released.
+    /// Deterministic initial xorshift32 seed for synthetic Blow Mic white noise.
+    pub const DEFAULT_MIC_LFSR: u32 = 0x6D2B_79F5;
+
+    /// Resets touchscreen controller state with stylus released and microphone idle.
     pub fn reset(&mut self) {
         self.hold = false;
         self.data_pos = 0;
@@ -491,6 +513,34 @@ impl Tsc {
         self.conv_result = 0;
         self.touch_x = 0;
         self.touch_y = 0xFFF;
+        self.mic_blow = false;
+        self.mic_lfsr = Self::DEFAULT_MIC_LFSR;
+    }
+
+    /// Enables or disables synthetic deterministic Blow Mic noise on TSC channel `0x60`.
+    pub fn set_mic_blow(&mut self, blowing: bool) {
+        self.mic_blow = blowing;
+    }
+
+    /// Returns whether synthetic Blow Mic noise is currently held.
+    #[inline]
+    #[must_use]
+    pub fn mic_blow(&self) -> bool {
+        self.mic_blow
+    }
+
+    /// Produces the next deterministic 12-bit microphone ADC sample when blowing into the mic.
+    fn next_mic_noise(&mut self) -> u16 {
+        let mut x = if self.mic_lfsr == 0 { Self::DEFAULT_MIC_LFSR } else { self.mic_lfsr };
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.mic_lfsr = x;
+        // Scale signed 16-bit white noise to ~75% amplitude centered at 0x800 (0x200..=0xE00),
+        // giving strong zero-crossings and peak-to-peak swing without rail saturation.
+        let raw = (x >> 16) as i16;
+        let sample = raw - (raw / 4);
+        ((sample as u16) ^ 0x8000) >> 4
     }
 
     /// Updates touchscreen coordinates (`y == 0xFFF` means released).
@@ -528,8 +578,14 @@ impl Tsc {
             self.conv_result = match self.control_byte & 0x70 {
                 0x10 => self.touch_y,
                 0x50 => self.touch_x,
-                // Silent mic stub: sample = 0 -> (0 ^ 0x8000) >> 4 = 0x800.
-                0x60 => 0x0800,
+                // Microphone ADC: centered silence (0x800) when idle, deterministic white noise when blowing.
+                0x60 => {
+                    if self.mic_blow {
+                        self.next_mic_noise()
+                    } else {
+                        0x0800
+                    }
+                }
                 _ => 0x0FFF,
             };
 
@@ -718,7 +774,7 @@ mod tests {
         let adc = ((u16::from(hi) << 5) | (u16::from(lo) >> 3)) & 0x0FFF;
         assert_eq!(adc, 128 << 4);
 
-        // Command 0xE0 -> channel 0x60 (silent mic = 0x800).
+        // Command 0xE0 -> channel 0x60 (silent mic = 0x800 when idle).
         spi.write_data(0xE0, &mut sched, 0);
         spi.transfer_done();
         spi.write_data(0x00, &mut sched, 0);
@@ -729,5 +785,59 @@ mod tests {
         let mlo = spi.read_data();
         let mic = ((u16::from(mhi) << 5) | (u16::from(mlo) >> 3)) & 0x0FFF;
         assert_eq!(mic, 0x0800);
+    }
+
+    #[test]
+    fn tsc_blow_mic_generates_deterministic_noise_centered_around_silence() {
+        let read_mic = |spi: &mut SpiHost, sched: &mut Scheduler, cmd: u8| -> u16 {
+            spi.write_data(cmd, sched, 0);
+            spi.transfer_done();
+            spi.write_data(0x00, sched, 0);
+            spi.transfer_done();
+            let hi = spi.read_data();
+            spi.write_data(0x00, sched, 0);
+            spi.transfer_done();
+            let lo = spi.read_data();
+            ((u16::from(hi) << 5) | (u16::from(lo) >> 3)) & 0x0FFF
+        };
+
+        let mut spi_a = SpiHost::default();
+        let mut spi_b = SpiHost::default();
+        let mut sched = Scheduler::new();
+        spi_a.write_cnt(0x8A00);
+        spi_b.write_cnt(0x8A00);
+        spi_a.tsc.set_mic_blow(true);
+        spi_b.tsc.set_mic_blow(true);
+
+        let mut min_v = u16::MAX;
+        let mut max_v = 0u16;
+        let mut below_mid = 0u32;
+        let mut above_mid = 0u32;
+        for _ in 0..64 {
+            let a = read_mic(&mut spi_a, &mut sched, 0xE0);
+            let b = read_mic(&mut spi_b, &mut sched, 0xE0);
+            assert_eq!(a, b, "blow mic noise must be deterministic");
+            assert!((0x200..=0xE00).contains(&a), "sample {a:#x} out of expected range");
+            min_v = min_v.min(a);
+            max_v = max_v.max(a);
+            if a < 0x800 {
+                below_mid += 1;
+            } else if a > 0x800 {
+                above_mid += 1;
+            }
+        }
+        assert!(max_v - min_v > 0x800, "noise swing too small: {min_v:#x}..={max_v:#x}");
+        assert!(
+            below_mid > 10 && above_mid > 10,
+            "noise must cross center: {below_mid}/{above_mid}"
+        );
+
+        // 8-bit conversion mode (bit 3 set: 0xE8) clears the low 4 bits.
+        let sample_8bit = read_mic(&mut spi_a, &mut sched, 0xE8);
+        assert_eq!(sample_8bit & 0x000F, 0);
+
+        // Releasing Blow Mic immediately returns centered silence (0x800).
+        spi_a.tsc.set_mic_blow(false);
+        assert_eq!(read_mic(&mut spi_a, &mut sched, 0xE0), 0x0800);
     }
 }

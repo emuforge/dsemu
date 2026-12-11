@@ -27,7 +27,7 @@ const fn button(name: &'static str, pad: &'static str) -> Button {
 }
 
 /// The Nintendo DS buttons mapped onto a standard gamepad.
-static BUTTONS: [Button; 13] = [
+static BUTTONS: [Button; 14] = [
     button("a", "east"),
     button("b", "south"),
     button("x", "north"),
@@ -41,9 +41,10 @@ static BUTTONS: [Button; 13] = [
     button("left", "left"),
     button("right", "right"),
     button("lid", "none"),
+    button("blow_mic", "l2"),
 ];
 
-/// Active-low `KEYINPUT` / `EXTKEYIN` bit indices for the first 12 buttons (Lid is index 12).
+/// Active-low `KEYINPUT` / `EXTKEYIN` bit indices for the first 12 buttons (Lid is 12, Blow Mic is 13).
 const KEY_BITS: [u32; 12] = [
     1 << 0,  // A
     1 << 1,  // B
@@ -60,6 +61,7 @@ const KEY_BITS: [u32; 12] = [
 ];
 
 const LID_BUTTON_INDEX: usize = 12;
+const BLOW_MIC_BUTTON_INDEX: usize = 13;
 
 const SETTING_LAYOUT: usize = 0;
 const SETTING_GAP: usize = 1;
@@ -213,9 +215,9 @@ fn build_settings(gpu_names: &[String]) -> &'static [Setting] {
 }
 
 const HELP: &str = "\
-Keys: arrows or W A S D, X (A), Z (B), S/E (X), A/Q (Y), 1 (L), 2 (R), Enter (Start), Backspace (Select)
+Keys: arrows or W A S D, X (A), Z (B), V (X), C (Y), 1 (L), 2 (R), Q (Blow Mic), Enter (Start), Backspace (Select)
 Touchscreen: click and drag on the bottom screen (big or small in Hybrid layouts)
-Gamepad: D-pad or left stick, face buttons (A/B/X/Y), L1/R1 (L/R), Start, Select (Lid can be bound in Controls)
+Gamepad: D-pad or left stick, face buttons (A/B/X/Y), L1/R1 (L/R), L2 (Blow Mic), Start, Select (Lid can be bound in Controls)
 GPU: Automatic uses a hardware Vulkan GPU when available and falls back to the CPU software renderer.
 CPU: Automatic uses the native JIT when available and falls back to the interpreter on unsupported hosts (such as WebAssembly).";
 
@@ -254,9 +256,9 @@ pub fn core() -> Core {
     Core { emulator: emulator(), opens: Opens::Files }
 }
 
-/// Converts `forge-app` active-high button mask into DS active-low mask (`0` = pressed, `1` = released)
-/// plus `lid_closed`.
-fn decode_buttons(held: u32) -> (u32, bool) {
+/// Converts `forge-app` active-high button mask into DS active-low mask (`0` = pressed, `1` = released),
+/// `lid_closed`, and `blow_mic`.
+fn decode_buttons(held: u32) -> (u32, bool, bool) {
     let mut active_low = 0x0FFF_u32;
     for (idx, &bit) in KEY_BITS.iter().enumerate() {
         if (held & (1 << idx)) != 0 {
@@ -264,7 +266,8 @@ fn decode_buttons(held: u32) -> (u32, bool) {
         }
     }
     let lid_closed = (held & (1 << LID_BUTTON_INDEX)) != 0;
-    (active_low, lid_closed)
+    let blow_mic = (held & (1 << BLOW_MIC_BUTTON_INDEX)) != 0;
+    (active_low, lid_closed, blow_mic)
 }
 
 #[cfg(all(unix, not(target_family = "wasm")))]
@@ -447,9 +450,10 @@ impl Console for Game {
     }
 
     fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
-        let (key_mask, lid_closed) = decode_buttons(input[0].buttons);
+        let (key_mask, lid_closed, blow_mic) = decode_buttons(input[0].buttons);
         self.nds.set_keys(key_mask);
         self.nds.set_lid_closed(lid_closed);
+        self.nds.set_mic_blow(blow_mic);
 
         #[cfg(not(target_family = "wasm"))]
         {
@@ -680,15 +684,18 @@ mod tests {
     fn each_button_maps_to_a_distinct_ds_key_or_lid() {
         let mut seen = 0u32;
         for (at, btn) in BUTTONS.iter().enumerate().take(12) {
-            let (mask, lid) = decode_buttons(1 << at);
-            assert!(!lid);
+            let (mask, lid, mic) = decode_buttons(1 << at);
+            assert!(!lid && !mic);
             let cleared = 0x0FFF ^ mask;
             assert!(cleared.is_power_of_two() && (seen & cleared) == 0, "{}", btn.name);
             seen |= cleared;
         }
         assert_eq!(seen, 0x0FFF);
-        let (mask, lid) = decode_buttons(1 << LID_BUTTON_INDEX);
+        let (mask, lid, mic) = decode_buttons(1 << LID_BUTTON_INDEX);
         assert_eq!(mask, 0x0FFF);
-        assert!(lid);
+        assert!(lid && !mic);
+        let (mask, lid, mic) = decode_buttons(1 << BLOW_MIC_BUTTON_INDEX);
+        assert_eq!(mask, 0x0FFF);
+        assert!(!lid && mic);
     }
 }

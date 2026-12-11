@@ -447,6 +447,11 @@ impl Nds {
         self.bus.set_lid_closed(closed);
     }
 
+    /// Enables or disables deterministic Blow Mic noise on the microphone ADC.
+    pub fn set_mic_blow(&mut self, blowing: bool) {
+        self.bus.set_mic_blow(blowing);
+    }
+
     /// Returns the front top-screen 256x192 framebuffer (`RGBA8` packed as `r | g<<8 | b<<16 | 0xFF<<24`).
     #[must_use]
     pub fn framebuffer_top(&self) -> &[u32; SCREEN_PIXELS] {

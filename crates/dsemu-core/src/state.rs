@@ -364,7 +364,7 @@ fn state_rtc(r: &mut Rtc, io: &mut StateIo) {
 }
 
 fn state_spi(spi: &mut SpiHost, io: &mut StateIo) {
-    io.section(*b"SPI\0", 1, |io, _| {
+    io.section(*b"SPI\0", 2, |io, ver| {
         spi.cnt.state(io);
         let PowerMan { hold, data_pos, data, index, registers, reg_masks, power_off_requested } =
             &mut spi.power_man;
@@ -385,8 +385,17 @@ fn state_spi(spi: &mut SpiHost, io: &mut StateIo) {
         status_reg.state(io);
         addr.state(io);
 
-        let Tsc { hold, data_pos, data, control_byte, conv_result, touch_x, touch_y } =
-            &mut spi.tsc;
+        let Tsc {
+            hold,
+            data_pos,
+            data,
+            control_byte,
+            conv_result,
+            touch_x,
+            touch_y,
+            mic_blow,
+            mic_lfsr,
+        } = &mut spi.tsc;
         hold.state(io);
         data_pos.state(io);
         data.state(io);
@@ -394,6 +403,13 @@ fn state_spi(spi: &mut SpiHost, io: &mut StateIo) {
         conv_result.state(io);
         touch_x.state(io);
         touch_y.state(io);
+        if ver >= 2 {
+            mic_blow.state(io);
+            mic_lfsr.state(io);
+        } else if io.loading() {
+            *mic_blow = false;
+            *mic_lfsr = Tsc::DEFAULT_MIC_LFSR;
+        }
     });
 }
 

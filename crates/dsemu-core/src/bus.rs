@@ -1347,6 +1347,11 @@ impl Bus {
         }
     }
 
+    /// Enables or disables deterministic Blow Mic noise on the TSC microphone ADC.
+    pub fn set_mic_blow(&mut self, blowing: bool) {
+        self.spi.tsc.set_mic_blow(blowing);
+    }
+
     // ---- Action dispatchers ----
 
     pub(crate) fn apply_gx_action(&mut self, act: GxAction) {
