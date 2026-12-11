@@ -336,6 +336,7 @@ impl Drop for GpuImage {
 pub(crate) struct VkDeviceInner {
     pub _instance: Arc<VkInstance>,
     pub device: ash::Device,
+    #[cfg(unix)]
     pub queue_family: u32,
     pub queue: vk::Queue,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
@@ -886,6 +887,7 @@ impl VkContext {
         let dev = Arc::new(VkDeviceInner {
             _instance: inst,
             device,
+            #[cfg(unix)]
             queue_family,
             queue,
             mem_props,
