@@ -18,7 +18,7 @@ use std::fmt;
 
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
-use cranelift_codegen::ir::{AbiParam, Signature};
+use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature};
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -32,8 +32,8 @@ use crate::cache::{
 };
 use crate::emit::{BlockConfig, BlockEmitter};
 use crate::runtime::{
-    ARM7_HELPERS, ARM9_HELPERS, BlockFn, CodeHeap, DEFAULT_HEAP_BYTES, JitCtx, invoke_block,
-    step_arm7_interp, step_arm9_interp,
+    ARM7_HELPERS, ARM9_HELPERS, BlockPtr, CodeHeap, DEFAULT_HEAP_BYTES, JitCtx, TrampolineFn,
+    invoke_block, step_arm7_interp, step_arm9_interp,
 };
 use crate::thumb::{emit_thumb_block, scan_thumb_block};
 
@@ -60,11 +60,22 @@ pub struct JitStats {
     pub arm9_block_runs: u64,
     /// Total ARM7 block invocations.
     pub arm7_block_runs: u64,
+    /// Total compiled blocks invalidated by SMC or CP15 changes.
+    pub blocks_invalidated: u64,
     /// Number of times the executable code heap filled and reset.
     pub heap_resets: u64,
     /// Bytes currently allocated in the executable code heap.
     pub code_bytes: usize,
 }
+
+/// Default executions of a block entry before compiling it with Cranelift (avoids compiling 1-shot boot code).
+const DEFAULT_COMPILE_THRESHOLD: u8 = 64;
+
+/// Approximate ARM9 clock ticks per 60 Hz frame (`67,027,964 / 60`).
+const FRAME_ARM9_TICKS: u64 = 1_120_000;
+
+/// Maximum blocks compiled per emulated frame in normal mode to prevent warmup frame-pacing spikes.
+const MAX_COMPILES_PER_FRAME: u16 = 24;
 
 /// Cranelift block recompiler implementing [`CpuJitBackend`] for both ARM9 and ARM7.
 pub struct DsemuJit {
@@ -72,8 +83,13 @@ pub struct DsemuJit {
     call_conv: CallConv,
     context: Context,
     func_ctx: FunctionBuilderContext,
+    _trampoline_heap: CodeHeap,
+    trampoline: TrampolineFn,
     heap: CodeHeap,
     heap_bytes: usize,
+    compile_threshold: u8,
+    budget_ts: u64,
+    budget_compiles: u16,
     cache: BlockCache,
     stats: JitStats,
 }
@@ -85,13 +101,18 @@ impl fmt::Debug for DsemuJit {
 }
 
 impl DsemuJit {
-    /// Creates a new ARM9/ARM7 Cranelift block JIT with the default 64 MiB code heap.
+    /// Creates a new ARM9/ARM7 Cranelift block JIT with default settings (`opt_level = speed`,
+    /// backtracking regalloc, 64 MiB code heap, hotness threshold = 64).
     pub fn new() -> Result<Self, JitError> {
-        Self::with_options(DEFAULT_HEAP_BYTES, true)
+        Self::with_options(DEFAULT_HEAP_BYTES, true, DEFAULT_COMPILE_THRESHOLD)
     }
 
-    /// Creates a new JIT with explicit heap size and Cranelift optimization toggle.
-    pub fn with_options(heap_bytes: usize, optimise: bool) -> Result<Self, JitError> {
+    /// Creates a new JIT with explicit heap size, Cranelift optimization toggle, and compile threshold.
+    pub fn with_options(
+        heap_bytes: usize,
+        optimise: bool,
+        compile_threshold: u8,
+    ) -> Result<Self, JitError> {
         if !cfg!(target_endian = "little") {
             return Err(JitError("dsemu-jit requires a little-endian host".into()));
         }
@@ -100,6 +121,10 @@ impl DsemuJit {
             f.set(k, v).map_err(|e| JitError(format!("cranelift flag {k}={v}: {e}")))
         };
         set(&mut flags, "opt_level", if optimise { "speed" } else { "none" })?;
+        if !optimise {
+            let _ = flags.set("regalloc_algorithm", "single_pass");
+        }
+        set(&mut flags, "preserve_frame_pointers", "true")?;
         set(&mut flags, "use_colocated_libcalls", "false")?;
         set(&mut flags, "is_pic", "false")?;
         set(&mut flags, "enable_verifier", if cfg!(test) { "true" } else { "false" })?;
@@ -112,23 +137,82 @@ impl DsemuJit {
         let heap = CodeHeap::new(heap_bytes).ok_or_else(|| {
             JitError("executable JIT code memory unavailable on this host".into())
         })?;
+        let mut trampoline_heap = CodeHeap::new(4096).ok_or_else(|| {
+            JitError("executable JIT trampoline memory unavailable on this host".into())
+        })?;
+
+        let mut context = Context::new();
+        let mut func_ctx = FunctionBuilderContext::new();
+        let trampoline = Self::compile_trampoline(
+            &*isa,
+            call_conv,
+            &mut context,
+            &mut func_ctx,
+            &mut trampoline_heap,
+        )?;
 
         Ok(Self {
             isa,
             call_conv,
-            context: Context::new(),
-            func_ctx: FunctionBuilderContext::new(),
+            context,
+            func_ctx,
+            _trampoline_heap: trampoline_heap,
+            trampoline,
             heap,
             heap_bytes,
+            compile_threshold,
+            budget_ts: 0,
+            budget_compiles: 0,
             cache: BlockCache::new(),
             stats: JitStats::default(),
         })
     }
 
+    /// Compiles the single C-ABI -> `CallConv::Tail` trampoline `extern "C" fn(*mut JitCtx, BlockPtr)`.
+    fn compile_trampoline(
+        isa: &dyn cranelift_codegen::isa::TargetIsa,
+        call_conv: CallConv,
+        context: &mut Context,
+        func_ctx: &mut FunctionBuilderContext,
+        trampoline_heap: &mut CodeHeap,
+    ) -> Result<TrampolineFn, JitError> {
+        let ptr_ty = isa.pointer_type();
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(ptr_ty));
+        sig.params.push(AbiParam::new(ptr_ty));
+
+        context.clear();
+        context.func.signature = sig;
+
+        let mut fb = FunctionBuilder::new(&mut context.func, func_ctx);
+        let entry = fb.create_block();
+        fb.append_block_params_for_function_params(entry);
+        fb.switch_to_block(entry);
+        fb.seal_block(entry);
+
+        let ctx_ptr = fb.block_params(entry)[0];
+        let target_fn = fb.block_params(entry)[1];
+
+        let mut tail_sig = Signature::new(CallConv::Tail);
+        tail_sig.params.push(AbiParam::new(ptr_ty));
+        let sig_tail = fb.import_signature(tail_sig);
+
+        fb.ins().call_indirect(sig_tail, target_fn, &[ctx_ptr]);
+        fb.ins().return_(&[]);
+        fb.finalize();
+
+        let compiled = context
+            .compile(isa, &mut ControlPlane::default())
+            .map_err(|e| JitError(format!("trampoline compile failed: {e:?}")))?;
+        trampoline_heap
+            .push_trampoline(compiled.code_buffer())
+            .ok_or_else(|| JitError("trampoline allocation failed".into()))
+    }
+
     /// Returns `true` if the host supports Cranelift native compilation and executable JIT memory.
     #[must_use]
     pub fn is_available() -> bool {
-        Self::with_options(64 * 1024, false).is_ok()
+        Self::with_options(64 * 1024, false, DEFAULT_COMPILE_THRESHOLD).is_ok()
     }
 
     /// Returns current JIT compilation and execution statistics.
@@ -306,19 +390,27 @@ impl DsemuJit {
         u16::from_le_bytes([bus.arm7_bios[off], bus.arm7_bios[off + 1]])
     }
 
-    /// Compiles one ARM or Thumb basic block and pushes it into the executable heap.
+    /// Compiles one ARM or Thumb basic block (`CallConv::Tail`) and pushes it into the executable heap.
     fn compile_block(
         &mut self,
         cfg: BlockConfig,
         arm9: Option<&Arm9>,
         bus: &Bus,
-    ) -> Option<BlockFn> {
+    ) -> Option<BlockPtr> {
         let ptr_ty = self.isa.pointer_type();
-        let mut sig = Signature::new(self.call_conv);
+        let mut sig = Signature::new(CallConv::Tail);
         sig.params.push(AbiParam::new(ptr_ty));
 
         self.context.clear();
         self.context.func.signature = sig;
+
+        let fetch_word = |addr: u32| -> u32 {
+            if let Some(a9) = arm9 {
+                Self::fetch_arm9_u32(addr, a9, bus)
+            } else {
+                Self::fetch_arm7_u32(addr, bus)
+            }
+        };
 
         if cfg.thumb {
             let scan = if let Some(a9) = arm9 {
@@ -332,11 +424,11 @@ impl DsemuJit {
                 ptr_ty,
                 self.call_conv,
                 cfg,
-                scan.used_r,
-                scan.used_cpsr,
-                scan.has_self_loop,
+                &scan.leader_pcs,
+                scan.may_touch_io,
+                scan.is_idle_loop,
             );
-            emit_thumb_block(&mut em, &scan);
+            emit_thumb_block(&mut em, &scan, &fetch_word);
             em.finish();
         } else {
             let scan = if let Some(a9) = arm9 {
@@ -350,11 +442,11 @@ impl DsemuJit {
                 ptr_ty,
                 self.call_conv,
                 cfg,
-                scan.used_r,
-                scan.used_cpsr,
-                scan.has_self_loop,
+                &scan.leader_pcs,
+                scan.may_touch_io,
+                scan.is_idle_loop,
             );
-            emit_arm_block(&mut em, &scan);
+            emit_arm_block(&mut em, &scan, &fetch_word);
             em.finish();
         }
 
@@ -408,32 +500,60 @@ impl CpuJitBackend for DsemuJit {
             bus.cpu_timestamp[0] = ts;
         }
 
-        while ts < target {
-            if bus.code_epoch != self.cache.last_bus_epoch
-                || arm9.cp15_epoch != self.cache.last_cp15_epoch
-                || bus.code_dirty_regions != 0
-                || arm9.itcm_dirty != 0
-            {
-                self.cache.sync_dirty(bus, Some(arm9));
+        if bus.code_epoch != self.cache.last_bus_epoch
+            || arm9.cp15_epoch != self.cache.last_cp15_epoch
+            || bus.code_dirty_regions != 0
+            || arm9.itcm_dirty != 0
+        {
+            self.stats.blocks_invalidated += self.cache.sync_dirty(bus, Some(arm9));
+        }
+        self.cache.ensure_arm9_luts(arm9, bus);
+        if self.compile_threshold != 0 && ts.wrapping_sub(self.budget_ts) >= FRAME_ARM9_TICKS {
+            self.budget_ts = ts;
+            self.budget_compiles = 0;
+        }
+        {
+            let ev = bus.cpu_event_mask[0];
+            let active_ev = ((ev & 1) != 0 && (arm9.state.cpsr & 0x80) == 0)
+                || (ev & !1) != 0
+                || arm9.state.halted != 0;
+            if active_ev && arm9.handle_events(bus, &mut ts, &mut target) {
+                if arm9.state.halted == 2 {
+                    arm9.state.halted = 0;
+                }
+                return;
             }
+        }
 
+        let mut fast_rw = arm9.main_ram_fast_rw && arm9.itcm_size <= 0x0200_0000;
+        let mut ctx = JitCtx {
+            state: std::ptr::addr_of_mut!(arm9.state),
+            cpu: std::ptr::from_mut(arm9).cast::<u8>(),
+            bus: std::ptr::from_mut(bus),
+            main_ram: bus.main_ram.as_mut_ptr(),
+            dtcm: arm9.dtcm.as_mut_ptr(),
+            itcm: arm9.itcm.as_mut_ptr(),
+            rcc_ptr: std::ptr::addr_of_mut!(arm9.region_code_cycles),
+            arm7_wram: bus.arm7_wram.as_mut_ptr(),
+            shared_wram: bus.shared_wram.as_mut_ptr(),
+            has_code_main: self.cache.has_code_main.as_ptr(),
+            event_mask: std::ptr::addr_of!(bus.cpu_event_mask[0]),
+            helpers: std::ptr::addr_of!(ARM9_HELPERS),
+            l1: self.cache.arm9_l1.as_ptr(),
+            rd_lut: self.cache.arm9_rd_lut.as_ptr(),
+            wr_lut: self.cache.arm9_wr_lut.as_ptr(),
+            has_code_wram7: self.cache.has_code_wram7,
+            ts,
+            target,
+            has_code_swram: self.cache.has_code_swram,
+            force_exit: 0,
+            wram_cnt: bus.wram_cnt,
+        };
+
+        while ctx.ts < ctx.target {
             let thumb = arm9.state.thumb;
             let cur_pc = arm9.state.r[15].wrapping_sub(if thumb { 2 } else { 4 });
-
-            let Some(region) = Self::classify_arm9_code(cur_pc, arm9, bus) else {
-                step_arm9_interp(arm9, bus, &mut ts);
-                let ev = bus.cpu_event_mask[0];
-                let active_ev = ((ev & 1) != 0 && (arm9.state.cpsr & 0x80) == 0)
-                    || (ev & !1) != 0
-                    || arm9.state.halted != 0;
-                if active_ev && arm9.handle_events(bus, &mut ts, &mut target) {
-                    break;
-                }
-                continue;
-            };
-
-            let is_itcm = matches!(region, CodeRegion::Itcm(_));
-            let fast_rw = arm9.main_ram_fast_rw && arm9.itcm_size <= 0x0200_0000;
+            let is_itcm = cur_pc < arm9.itcm_size;
             let tag = arm9_tag(
                 cur_pc,
                 thumb,
@@ -445,89 +565,154 @@ impl CpuJitBackend for DsemuJit {
             );
             let l1_idx = arm9_l1_index(cur_pc);
             let entry = self.cache.arm9_l1[l1_idx];
+
             let func = if entry.tag == tag {
-                entry.func.unwrap()
+                entry.func
             } else if let Some(&f) = self.cache.arm9_l2.get(&tag) {
-                self.cache.arm9_l1[l1_idx] = L1Entry { tag, func: Some(f) };
+                self.cache.arm9_l1[l1_idx] = L1Entry { tag, func: f };
                 f
             } else {
+                let Some(region) = Self::classify_arm9_code(cur_pc, arm9, bus) else {
+                    bus.cpu_timestamp[0] = ctx.ts;
+                    step_arm9_interp(arm9, bus, &mut ctx.ts);
+                    ctx.target = bus.cpu_target[0];
+                    let ev = bus.cpu_event_mask[0];
+                    let active_ev = ((ev & 1) != 0 && (arm9.state.cpsr & 0x80) == 0)
+                        || (ev & !1) != 0
+                        || arm9.state.halted != 0;
+                    if active_ev && arm9.handle_events(bus, &mut ctx.ts, &mut ctx.target) {
+                        break;
+                    }
+                    continue;
+                };
+
+                let hot = self.cache.arm9_hot[l1_idx];
+                let over_budget =
+                    self.compile_threshold != 0 && self.budget_compiles >= MAX_COMPILES_PER_FRAME;
+                if hot < self.compile_threshold || over_budget {
+                    if hot < self.compile_threshold {
+                        self.cache.arm9_hot[l1_idx] = hot.saturating_add(1);
+                    }
+                    let step = if thumb { 2u32 } else { 4u32 };
+                    let page_1k = cur_pc & !0x3FF;
+                    let mut broke_slice = false;
+                    for _ in 0..24 {
+                        let expected_r15 = arm9.state.r[15].wrapping_add(step);
+                        bus.cpu_timestamp[0] = ctx.ts;
+                        step_arm9_interp(arm9, bus, &mut ctx.ts);
+                        ctx.target = bus.cpu_target[0];
+                        if bus.code_dirty_regions != 0
+                            || arm9.itcm_dirty != 0
+                            || bus.code_epoch != self.cache.last_bus_epoch
+                            || arm9.cp15_epoch != self.cache.last_cp15_epoch
+                            || bus.wram_cnt != ctx.wram_cnt
+                        {
+                            self.stats.blocks_invalidated += self.cache.sync_dirty(bus, Some(arm9));
+                            self.cache.ensure_arm9_luts(arm9, bus);
+                            fast_rw = arm9.main_ram_fast_rw && arm9.itcm_size <= 0x0200_0000;
+                            ctx.has_code_wram7 = self.cache.has_code_wram7;
+                            ctx.has_code_swram = self.cache.has_code_swram;
+                            ctx.wram_cnt = bus.wram_cnt;
+                            let ev = bus.cpu_event_mask[0];
+                            let active_ev = ((ev & 1) != 0 && (arm9.state.cpsr & 0x80) == 0)
+                                || (ev & !1) != 0
+                                || arm9.state.halted != 0;
+                            if active_ev && arm9.handle_events(bus, &mut ctx.ts, &mut ctx.target) {
+                                broke_slice = true;
+                            }
+                            break;
+                        }
+                        let ev = bus.cpu_event_mask[0];
+                        let active_ev = ((ev & 1) != 0 && (arm9.state.cpsr & 0x80) == 0)
+                            || (ev & !1) != 0
+                            || arm9.state.halted != 0;
+                        if active_ev {
+                            if arm9.handle_events(bus, &mut ctx.ts, &mut ctx.target) {
+                                broke_slice = true;
+                            }
+                            break;
+                        }
+                        if ctx.ts >= ctx.target
+                            || arm9.state.thumb != thumb
+                            || arm9.state.r[15] != expected_r15
+                            || (arm9.state.r[15].wrapping_sub(step) & !0x3FF) != page_1k
+                        {
+                            break;
+                        }
+                    }
+                    if broke_slice {
+                        break;
+                    }
+                    continue;
+                }
+
                 let cfg = BlockConfig {
                     is_arm9: true,
                     thumb,
                     start_pc: if thumb { cur_pc & !1 } else { cur_pc & !3 },
                     is_itcm,
                     rcc: arm9.region_code_cycles,
+                    tag_hi_no_thumb: tag & !0x0000_0001_FFFF_FFFF,
+                    arm9_itcm_size: arm9.itcm_size,
+                    arm9_itcm_fast_rd: arm9.itcm_fast_rd,
+                    arm9_itcm_fast_exec: arm9.itcm_fast_exec,
+                    arm9_itcm_rcc: i32::from(arm9.itcm_rcc),
+                    dtcm_base: arm9.dtcm_base,
+                    dtcm_mask: arm9.dtcm_mask,
                     arm9_main_fast_rw: fast_rw,
+                    arm9_main_fast_exec: arm9.main_ram_fast_exec,
+                    arm9_main_rcc: i32::from(arm9.main_ram_rcc),
                     arm9_main_t16: i32::from(arm9.main_ram_t16),
                     arm9_main_t32: i32::from(arm9.main_ram_t32),
+                    arm9_main_t32s: i32::from(arm9.main_ram_t32s),
+                    swram7_base: 0,
+                    swram7_mask: 0,
                     arm7_timings: [1; 4],
                 };
                 if let Some(f) = self.compile_block(cfg, Some(arm9), bus) {
                     self.cache.insert_arm9(cur_pc, tag, region, f);
+                    ctx.has_code_swram = self.cache.has_code_swram;
                     self.stats.arm9_blocks_compiled += 1;
+                    self.budget_compiles = self.budget_compiles.saturating_add(1);
                     f
                 } else {
-                    step_arm9_interp(arm9, bus, &mut ts);
+                    bus.cpu_timestamp[0] = ctx.ts;
+                    step_arm9_interp(arm9, bus, &mut ctx.ts);
+                    ctx.target = bus.cpu_target[0];
                     continue;
                 }
             };
 
-            let state_ptr = std::ptr::addr_of_mut!(arm9.state);
-            let dtcm_ptr = arm9.dtcm.as_mut_ptr();
-            let dtcm_base = arm9.dtcm_base;
-            let dtcm_mask = arm9.dtcm_mask;
-            let t16 = i32::from(arm9.main_ram_t16);
-            let t32 = i32::from(arm9.main_ram_t32);
-            let cpu_ptr = std::ptr::from_mut(arm9).cast::<u8>();
-
-            let main_ram_ptr = bus.main_ram.as_mut_ptr();
-            let arm7_wram_ptr = bus.arm7_wram.as_mut_ptr();
-            let code_dirty_main_ptr = bus.code_dirty_main.as_mut_ptr();
-            let code_dirty_regions_ptr = std::ptr::addr_of_mut!(bus.code_dirty_regions);
-            let code_dirty_wram7_ptr = std::ptr::addr_of_mut!(bus.code_dirty_wram7);
-            let event_mask_ptr = std::ptr::addr_of!(bus.cpu_event_mask[0]);
-            let bus_ptr = std::ptr::from_mut(bus);
-
-            let mut ctx = JitCtx {
-                state: state_ptr,
-                cpu: cpu_ptr,
-                bus: bus_ptr,
-                main_ram: main_ram_ptr,
-                dtcm: dtcm_ptr,
-                arm7_wram: arm7_wram_ptr,
-                has_code_main: self.cache.has_code_main.as_ptr(),
-                code_dirty_main: code_dirty_main_ptr,
-                code_dirty_regions: code_dirty_regions_ptr,
-                code_dirty_wram7: code_dirty_wram7_ptr,
-                event_mask: event_mask_ptr,
-                helpers: std::ptr::addr_of!(ARM9_HELPERS),
-                has_code_wram7: self.cache.has_code_wram7,
-                ts,
-                target,
-                dtcm_base,
-                dtcm_mask,
-                force_exit: 0,
-                main_ram_fast_rw: u32::from(fast_rw),
-                main_ram_t16: t16,
-                main_ram_t32: t32,
-            };
-
-            invoke_block(func, &mut ctx);
+            ctx.force_exit = 0;
+            invoke_block(self.trampoline, func, &mut ctx);
             self.stats.arm9_block_runs += 1;
 
-            ts = ctx.ts;
-            target = ctx.target;
-            bus.cpu_timestamp[0] = ts;
-
-            let ev = bus.cpu_event_mask[0];
-            let active_ev = ((ev & 1) != 0 && (arm9.state.cpsr & 0x80) == 0)
-                || (ev & !1) != 0
-                || arm9.state.halted != 0;
-            if active_ev && arm9.handle_events(bus, &mut ts, &mut target) {
-                break;
+            if ctx.force_exit != 0 {
+                bus.cpu_timestamp[0] = ctx.ts;
+                if bus.code_dirty_regions != 0
+                    || arm9.itcm_dirty != 0
+                    || bus.code_epoch != self.cache.last_bus_epoch
+                    || arm9.cp15_epoch != self.cache.last_cp15_epoch
+                    || bus.wram_cnt != ctx.wram_cnt
+                {
+                    self.stats.blocks_invalidated += self.cache.sync_dirty(bus, Some(arm9));
+                    self.cache.ensure_arm9_luts(arm9, bus);
+                    fast_rw = arm9.main_ram_fast_rw && arm9.itcm_size <= 0x0200_0000;
+                    ctx.has_code_wram7 = self.cache.has_code_wram7;
+                    ctx.has_code_swram = self.cache.has_code_swram;
+                    ctx.wram_cnt = bus.wram_cnt;
+                }
+                let ev = bus.cpu_event_mask[0];
+                let active_ev = ((ev & 1) != 0 && (arm9.state.cpsr & 0x80) == 0)
+                    || (ev & !1) != 0
+                    || arm9.state.halted != 0;
+                if active_ev && arm9.handle_events(bus, &mut ctx.ts, &mut ctx.target) {
+                    break;
+                }
             }
         }
 
+        bus.cpu_timestamp[0] = ctx.ts;
         if arm9.state.halted == 2 {
             arm9.state.halted = 0;
         }
@@ -564,45 +749,149 @@ impl CpuJitBackend for DsemuJit {
             bus.cpu_timestamp[1] = ts;
         }
 
-        while ts < target {
-            if bus.code_epoch != self.cache.last_bus_epoch || bus.code_dirty_regions != 0 {
-                self.cache.sync_dirty(bus, None);
+        if bus.code_epoch != self.cache.last_bus_epoch || bus.code_dirty_regions != 0 {
+            self.stats.blocks_invalidated += self.cache.sync_dirty(bus, None);
+        }
+        {
+            let ev = bus.cpu_event_mask[1];
+            let active_ev = ((ev & 1) != 0 && (arm7.state.cpsr & 0x80) == 0)
+                || (ev & !1) != 0
+                || arm7.state.halted != 0;
+            if active_ev && arm7.handle_events(bus, &mut ts, &mut target) {
+                if arm7.state.halted == 2 {
+                    arm7.state.halted = 0;
+                }
+                return;
             }
+        }
 
+        let mut ctx = JitCtx {
+            state: std::ptr::addr_of_mut!(arm7.state),
+            cpu: std::ptr::from_mut(arm7).cast::<u8>(),
+            bus: std::ptr::from_mut(bus),
+            main_ram: bus.main_ram.as_mut_ptr(),
+            dtcm: std::ptr::null_mut(),
+            itcm: std::ptr::null_mut(),
+            rcc_ptr: std::ptr::null_mut(),
+            arm7_wram: bus.arm7_wram.as_mut_ptr(),
+            shared_wram: bus.shared_wram.as_mut_ptr(),
+            has_code_main: self.cache.has_code_main.as_ptr(),
+            event_mask: std::ptr::addr_of!(bus.cpu_event_mask[1]),
+            helpers: std::ptr::addr_of!(ARM7_HELPERS),
+            l1: self.cache.arm7_l1.as_ptr(),
+            rd_lut: std::ptr::null(),
+            wr_lut: std::ptr::null(),
+            has_code_wram7: self.cache.has_code_wram7,
+            ts,
+            target,
+            has_code_swram: self.cache.has_code_swram,
+            force_exit: 0,
+            wram_cnt: bus.wram_cnt,
+        };
+
+        while ctx.ts < ctx.target {
             let thumb = arm7.state.thumb;
             let cur_pc = arm7.state.r[15].wrapping_sub(if thumb { 2 } else { 4 });
-
-            let Some(region) = Self::classify_arm7_code(cur_pc, bus) else {
-                step_arm7_interp(arm7, bus, &mut ts);
-                let ev = bus.cpu_event_mask[1];
-                let active_ev = ((ev & 1) != 0 && (arm7.state.cpsr & 0x80) == 0)
-                    || (ev & !1) != 0
-                    || arm7.state.halted != 0;
-                if active_ev && arm7.handle_events(bus, &mut ts, &mut target) {
-                    break;
-                }
-                continue;
-            };
-
             let timings = arm7.code_timings;
             let tag = arm7_tag(cur_pc, thumb, timings);
             let l1_idx = arm7_l1_index(cur_pc);
             let entry = self.cache.arm7_l1[l1_idx];
+
             let func = if entry.tag == tag {
-                entry.func.unwrap()
+                entry.func
             } else if let Some(&f) = self.cache.arm7_l2.get(&tag) {
-                self.cache.arm7_l1[l1_idx] = L1Entry { tag, func: Some(f) };
+                self.cache.arm7_l1[l1_idx] = L1Entry { tag, func: f };
                 f
             } else {
+                let Some(region) = Self::classify_arm7_code(cur_pc, bus) else {
+                    bus.cpu_timestamp[1] = ctx.ts;
+                    step_arm7_interp(arm7, bus, &mut ctx.ts);
+                    ctx.target = bus.cpu_target[1];
+                    let ev = bus.cpu_event_mask[1];
+                    let active_ev = ((ev & 1) != 0 && (arm7.state.cpsr & 0x80) == 0)
+                        || (ev & !1) != 0
+                        || arm7.state.halted != 0;
+                    if active_ev && arm7.handle_events(bus, &mut ctx.ts, &mut ctx.target) {
+                        break;
+                    }
+                    continue;
+                };
+
+                let hot = self.cache.arm7_hot[l1_idx];
+                let over_budget =
+                    self.compile_threshold != 0 && self.budget_compiles >= MAX_COMPILES_PER_FRAME;
+                if hot < self.compile_threshold || over_budget {
+                    if hot < self.compile_threshold {
+                        self.cache.arm7_hot[l1_idx] = hot.saturating_add(1);
+                    }
+                    let step = if thumb { 2u32 } else { 4u32 };
+                    let page_1k = cur_pc & !0x3FF;
+                    let mut broke_slice = false;
+                    for _ in 0..24 {
+                        let expected_r15 = arm7.state.r[15].wrapping_add(step);
+                        bus.cpu_timestamp[1] = ctx.ts;
+                        step_arm7_interp(arm7, bus, &mut ctx.ts);
+                        ctx.target = bus.cpu_target[1];
+                        if bus.code_dirty_regions != 0
+                            || bus.code_epoch != self.cache.last_bus_epoch
+                        {
+                            self.stats.blocks_invalidated += self.cache.sync_dirty(bus, None);
+                            ctx.has_code_wram7 = self.cache.has_code_wram7;
+                            ctx.has_code_swram = self.cache.has_code_swram;
+                            let ev = bus.cpu_event_mask[1];
+                            let active_ev = ((ev & 1) != 0 && (arm7.state.cpsr & 0x80) == 0)
+                                || (ev & !1) != 0
+                                || arm7.state.halted != 0;
+                            if active_ev && arm7.handle_events(bus, &mut ctx.ts, &mut ctx.target) {
+                                broke_slice = true;
+                            }
+                            break;
+                        }
+                        let ev = bus.cpu_event_mask[1];
+                        let active_ev = ((ev & 1) != 0 && (arm7.state.cpsr & 0x80) == 0)
+                            || (ev & !1) != 0
+                            || arm7.state.halted != 0;
+                        if active_ev {
+                            if arm7.handle_events(bus, &mut ctx.ts, &mut ctx.target) {
+                                broke_slice = true;
+                            }
+                            break;
+                        }
+                        if ctx.ts >= ctx.target
+                            || arm7.state.thumb != thumb
+                            || arm7.state.r[15] != expected_r15
+                            || (arm7.state.r[15].wrapping_sub(step) & !0x3FF) != page_1k
+                        {
+                            break;
+                        }
+                    }
+                    if broke_slice {
+                        break;
+                    }
+                    continue;
+                }
+
                 let cfg = BlockConfig {
                     is_arm9: false,
                     thumb,
                     start_pc: if thumb { cur_pc & !1 } else { cur_pc & !3 },
                     is_itcm: false,
                     rcc: 1,
+                    tag_hi_no_thumb: tag & !0x0000_0001_FFFF_FFFF,
+                    arm9_itcm_size: 0,
+                    arm9_itcm_fast_rd: false,
+                    arm9_itcm_fast_exec: false,
+                    arm9_itcm_rcc: 1,
+                    dtcm_base: 0xFFFF_FFFF,
+                    dtcm_mask: 0,
                     arm9_main_fast_rw: false,
+                    arm9_main_fast_exec: false,
+                    arm9_main_rcc: 1,
                     arm9_main_t16: 1,
                     arm9_main_t32: 1,
+                    arm9_main_t32s: 1,
+                    swram7_base: bus.swram7_base as u32,
+                    swram7_mask: bus.swram7_mask as u32,
                     arm7_timings: [
                         i32::from(timings[0]),
                         i32::from(timings[1]),
@@ -612,65 +901,41 @@ impl CpuJitBackend for DsemuJit {
                 };
                 if let Some(f) = self.compile_block(cfg, None, bus) {
                     self.cache.insert_arm7(cur_pc, tag, region, f);
+                    ctx.has_code_wram7 = self.cache.has_code_wram7;
+                    ctx.has_code_swram = self.cache.has_code_swram;
                     self.stats.arm7_blocks_compiled += 1;
+                    self.budget_compiles = self.budget_compiles.saturating_add(1);
                     f
                 } else {
-                    step_arm7_interp(arm7, bus, &mut ts);
+                    bus.cpu_timestamp[1] = ctx.ts;
+                    step_arm7_interp(arm7, bus, &mut ctx.ts);
+                    ctx.target = bus.cpu_target[1];
                     continue;
                 }
             };
 
-            let state_ptr = std::ptr::addr_of_mut!(arm7.state);
-            let cpu_ptr = std::ptr::from_mut(arm7).cast::<u8>();
-
-            let main_ram_ptr = bus.main_ram.as_mut_ptr();
-            let arm7_wram_ptr = bus.arm7_wram.as_mut_ptr();
-            let code_dirty_main_ptr = bus.code_dirty_main.as_mut_ptr();
-            let code_dirty_regions_ptr = std::ptr::addr_of_mut!(bus.code_dirty_regions);
-            let code_dirty_wram7_ptr = std::ptr::addr_of_mut!(bus.code_dirty_wram7);
-            let event_mask_ptr = std::ptr::addr_of!(bus.cpu_event_mask[1]);
-            let bus_ptr = std::ptr::from_mut(bus);
-
-            let mut ctx = JitCtx {
-                state: state_ptr,
-                cpu: cpu_ptr,
-                bus: bus_ptr,
-                main_ram: main_ram_ptr,
-                dtcm: std::ptr::null_mut(),
-                arm7_wram: arm7_wram_ptr,
-                has_code_main: self.cache.has_code_main.as_ptr(),
-                code_dirty_main: code_dirty_main_ptr,
-                code_dirty_regions: code_dirty_regions_ptr,
-                code_dirty_wram7: code_dirty_wram7_ptr,
-                event_mask: event_mask_ptr,
-                helpers: std::ptr::addr_of!(ARM7_HELPERS),
-                has_code_wram7: self.cache.has_code_wram7,
-                ts,
-                target,
-                dtcm_base: 0xFFFF_FFFF,
-                dtcm_mask: 0,
-                force_exit: 0,
-                main_ram_fast_rw: 0,
-                main_ram_t16: 1,
-                main_ram_t32: 1,
-            };
-
-            invoke_block(func, &mut ctx);
+            ctx.force_exit = 0;
+            invoke_block(self.trampoline, func, &mut ctx);
             self.stats.arm7_block_runs += 1;
 
-            ts = ctx.ts;
-            target = ctx.target;
-            bus.cpu_timestamp[1] = ts;
-
-            let ev = bus.cpu_event_mask[1];
-            let active_ev = ((ev & 1) != 0 && (arm7.state.cpsr & 0x80) == 0)
-                || (ev & !1) != 0
-                || arm7.state.halted != 0;
-            if active_ev && arm7.handle_events(bus, &mut ts, &mut target) {
-                break;
+            if ctx.force_exit != 0 {
+                bus.cpu_timestamp[1] = ctx.ts;
+                if bus.code_dirty_regions != 0 || bus.code_epoch != self.cache.last_bus_epoch {
+                    self.stats.blocks_invalidated += self.cache.sync_dirty(bus, None);
+                    ctx.has_code_wram7 = self.cache.has_code_wram7;
+                    ctx.has_code_swram = self.cache.has_code_swram;
+                }
+                let ev = bus.cpu_event_mask[1];
+                let active_ev = ((ev & 1) != 0 && (arm7.state.cpsr & 0x80) == 0)
+                    || (ev & !1) != 0
+                    || arm7.state.halted != 0;
+                if active_ev && arm7.handle_events(bus, &mut ctx.ts, &mut ctx.target) {
+                    break;
+                }
             }
         }
 
+        bus.cpu_timestamp[1] = ctx.ts;
         if arm7.state.halted == 2 {
             arm7.state.halted = 0;
         }
@@ -857,7 +1122,7 @@ mod tests {
 
     #[test]
     fn arm9_step_matches_interpreter_cycle_for_cycle_on_alu_and_memory() {
-        let Ok(mut jit) = DsemuJit::new() else {
+        let Ok(mut jit) = DsemuJit::with_options(1024 * 1024, false, 0) else {
             eprintln!("skipping JIT test: host unsupported");
             return;
         };
