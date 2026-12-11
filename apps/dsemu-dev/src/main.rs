@@ -7,7 +7,8 @@ use std::io::{self, Read};
 use std::time::Instant;
 
 use dsemu_core::Nds;
-use dsemu_core::gpu::{SCREEN_HEIGHT, SCREEN_WIDTH};
+use dsemu_core::gpu::{SCREEN_HEIGHT, SCREEN_WIDTH, ScreenLayout};
+use dsemu_vulkan::{TextureFilter, VulkanConfig, VulkanRenderer};
 
 fn fnv1a_bytes(data: &[u8]) -> u64 {
     let mut h: u64 = 14_695_981_039_346_656_037;
@@ -39,6 +40,37 @@ fn write_ppm(path: &str, fb: &[u32]) -> io::Result<()> {
         out.push(b);
     }
     fs::write(path, out)
+}
+
+fn write_ppm_rgba8(path: &str, w: u32, h: u32, rgba: &[u8]) -> io::Result<()> {
+    let mut out = Vec::with_capacity(32 + (w as usize) * (h as usize) * 3);
+    out.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+    for chunk in rgba.as_chunks::<4>().0 {
+        out.push(chunk[0]);
+        out.push(chunk[1]);
+        out.push(chunk[2]);
+    }
+    fs::write(path, out)
+}
+
+fn parse_layout(s: &str) -> ScreenLayout {
+    match s {
+        "horizontal" => ScreenLayout::Horizontal,
+        "hybrid-top" => ScreenLayout::HybridTop,
+        "hybrid-bottom" => ScreenLayout::HybridBottom,
+        "top" => ScreenLayout::TopOnly,
+        "bottom" => ScreenLayout::BottomOnly,
+        _ => ScreenLayout::Vertical,
+    }
+}
+
+fn parse_filter(s: &str) -> TextureFilter {
+    match s {
+        "bilinear" => TextureFilter::Bilinear,
+        "aniso4" => TextureFilter::Anisotropic4x,
+        "aniso16" => TextureFilter::Anisotropic16x,
+        _ => TextureFilter::Nearest,
+    }
 }
 
 fn read_rom(path: &str) -> io::Result<Vec<u8>> {
@@ -160,6 +192,106 @@ fn main() {
             let elapsed = start.elapsed().as_secs_f64();
             let fps = frames as f64 / elapsed;
             println!("{frames} frames in {elapsed:.3}s ({fps:.1} fps)");
+        }
+        "vk-bench" => {
+            let scale: u32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(2);
+            let layout = args.get(5).map(|s| parse_layout(s)).unwrap_or(ScreenLayout::Vertical);
+            let filter = args.get(6).map(|s| parse_filter(s)).unwrap_or(TextureFilter::Nearest);
+            let fxaa = args.get(7).is_some_and(|s| s == "fxaa");
+            let ppm_out = args.get(8).map(String::as_str);
+
+            let devices = dsemu_vulkan::enumerate_devices().expect("enumerate Vulkan devices");
+            let best = dsemu_vulkan::best_hardware_device(&devices).map(|d| d.name.as_str());
+            let mut vk = VulkanRenderer::new(
+                best,
+                VulkanConfig { render_scale: scale, tex_filter: filter, fxaa },
+            )
+            .expect("open VulkanRenderer");
+            let dev_name = vk.device_info().name.clone();
+            let (out_w, out_h) = vk.output_dimensions(layout, 0);
+            let mut pixels = vec![0u8; (out_w * out_h * 4) as usize];
+
+            let start = Instant::now();
+            for _ in 0..frames {
+                nds.run_frame_with_hw(&mut vk);
+                vk.present_pixels(layout, 0, &mut pixels).expect("present_pixels");
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            let fps = frames as f64 / elapsed;
+            println!(
+                "Vulkan ({dev_name}, {scale}x, {out_w}x{out_h}, {filter:?}, fxaa={fxaa}): {frames} frames in {elapsed:.3}s ({fps:.1} fps)"
+            );
+            if let Some(p) = ppm_out {
+                write_ppm_rgba8(p, out_w, out_h, &pixels).expect("write Vulkan PPM");
+            }
+        }
+        "vk-compare" => {
+            let scale: u32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let ppm_prefix = args.get(5).map(String::as_str);
+
+            let devices = dsemu_vulkan::enumerate_devices().expect("enumerate Vulkan devices");
+            let best = dsemu_vulkan::best_hardware_device(&devices).map(|d| d.name.as_str());
+            let mut vk = VulkanRenderer::new(
+                best,
+                VulkanConfig {
+                    render_scale: scale,
+                    tex_filter: TextureFilter::Nearest,
+                    fxaa: false,
+                },
+            )
+            .expect("open VulkanRenderer");
+
+            let mut nds_soft = Nds::new();
+            nds_soft.load_rom(&rom, None).expect("load NDS ROM (soft)");
+
+            for _ in 0..frames {
+                nds_soft.run_frame();
+                nds.run_frame_with_hw(&mut vk);
+            }
+            assert!(vk.take_error().is_none(), "Vulkan runtime error during vk-compare");
+
+            let (w, h) = vk.output_dimensions(ScreenLayout::Vertical, 0);
+            let mut vk_rgba = vec![0u8; (w * h * 4) as usize];
+            vk.present_pixels(ScreenLayout::Vertical, 0, &mut vk_rgba).expect("present_pixels");
+
+            let (sw, sh) = ScreenLayout::Vertical.dimensions(0);
+            let mut soft_rgba = vec![0u8; (sw * sh * 4) as usize];
+            nds_soft.composite_rgba(ScreenLayout::Vertical, 0, &mut soft_rgba);
+
+            if scale == 1 {
+                let mut exact = 0usize;
+                let mut sum_abs = 0u64;
+                let mut max_diff = 0u8;
+                let total_px = (sw * sh) as usize;
+                for (a, b) in
+                    soft_rgba.as_chunks::<4>().0.iter().zip(vk_rgba.as_chunks::<4>().0.iter())
+                {
+                    let dr = a[0].abs_diff(b[0]);
+                    let dg = a[1].abs_diff(b[1]);
+                    let db = a[2].abs_diff(b[2]);
+                    let m = dr.max(dg).max(db);
+                    if m == 0 {
+                        exact += 1;
+                    }
+                    if m > max_diff {
+                        max_diff = m;
+                    }
+                    sum_abs += u64::from(dr) + u64::from(dg) + u64::from(db);
+                }
+                let mean = sum_abs as f64 / (total_px as f64 * 3.0);
+                println!(
+                    "1x parity @ frame {frames}: exact={exact}/{total_px} ({:.2}%), mean_channel_diff={mean:.3}, max_diff={max_diff}",
+                    100.0 * exact as f64 / total_px as f64
+                );
+            } else {
+                println!("Rendered {frames} frames at {scale}x ({w}x{h})");
+            }
+
+            if let Some(prefix) = ppm_prefix {
+                write_ppm_rgba8(&format!("{prefix}_soft.ppm"), sw, sh, &soft_rgba)
+                    .expect("write soft PPM");
+                write_ppm_rgba8(&format!("{prefix}_vk.ppm"), w, h, &vk_rgba).expect("write vk PPM");
+            }
         }
         _ => {
             eprintln!("Unknown subcommand: {cmd}");

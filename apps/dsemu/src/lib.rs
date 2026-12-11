@@ -1,13 +1,20 @@
 //! dsemu's standalone mode. The app is forge's: this says what the Nintendo DS is,
-//! and joins `dsemu-core` to it.
+//! and joins `dsemu-core` (and `dsemu-vulkan` when a GPU is available) to it.
 #![deny(unsafe_code)]
+
+use std::sync::OnceLock;
 
 use dsemu_core::Nds;
 use dsemu_core::gpu::ScreenLayout;
 use forge_app::screen::Screen;
+#[cfg(all(unix, not(target_family = "wasm")))]
+use forge_app::screen::{SharedBuffer, SharedPicture};
 use forge_app::standalone::{
     Button, Console, Core, Emulator, Input, Opens, PLAYERS, Pointer, Setting, Start, Values,
 };
+
+#[cfg(not(target_family = "wasm"))]
+use dsemu_vulkan::{TextureFilter, VulkanConfig, VulkanRenderer};
 
 const fn button(name: &'static str, pad: &'static str) -> Button {
     Button { name, pad }
@@ -50,29 +57,19 @@ const LID_BUTTON_INDEX: usize = 12;
 
 const SETTING_LAYOUT: usize = 0;
 const SETTING_GAP: usize = 1;
+const SETTING_SCALE: usize = 2;
+const SETTING_AA: usize = 3;
+const SETTING_TEX_FILTER: usize = 4;
+const SETTING_GPU: usize = 5;
 
-static SETTINGS: [Setting; 2] = [
-    Setting {
-        name: "screen_layout",
-        label: "Screen layout",
-        values: Values::Choice(&["Vertical", "Horizontal", "Top only", "Bottom only"]),
-        default: 0,
-        at_reset: false,
-        on_controls: false,
-        excludes: "",
-        per_game: false,
-    },
-    Setting {
-        name: "screen_gap",
-        label: "Screen gap",
-        values: Values::Choice(&["None", "Small (8 px)", "Medium (24 px)", "Large (48 px)"]),
-        default: 0,
-        at_reset: false,
-        on_controls: false,
-        excludes: "",
-        per_game: false,
-    },
-];
+const SCALES: [u32; 6] = [1, 2, 3, 4, 6, 8];
+
+/// Detected Vulkan device names (non-CPU first, matching `GPU` setting choices after Automatic/Software).
+#[cfg(not(target_family = "wasm"))]
+static GPU_DEVICES: OnceLock<Vec<String>> = OnceLock::new();
+/// Best non-CPU Vulkan device selected by `Automatic`, if any.
+#[cfg(not(target_family = "wasm"))]
+static BEST_GPU: OnceLock<Option<String>> = OnceLock::new();
 
 /// Host audio sample rate (Hz, stereo).
 const SOUND_RATE: u32 = 48_000;
@@ -80,8 +77,10 @@ const SOUND_RATE: u32 = 48_000;
 fn layout_from_setting(v: i32) -> ScreenLayout {
     match v {
         1 => ScreenLayout::Horizontal,
-        2 => ScreenLayout::TopOnly,
-        3 => ScreenLayout::BottomOnly,
+        2 => ScreenLayout::HybridTop,
+        3 => ScreenLayout::HybridBottom,
+        4 => ScreenLayout::TopOnly,
+        5 => ScreenLayout::BottomOnly,
         _ => ScreenLayout::Vertical,
     }
 }
@@ -95,21 +94,144 @@ fn gap_from_setting(v: i32) -> u32 {
     }
 }
 
-/// What `forge-app` runs.
-pub static EMULATOR: Emulator = Emulator {
-    name: "dsemu",
-    version: env!("CARGO_PKG_VERSION"),
-    commit: option_env!("EMUFORGE_BUILD_COMMIT"),
-    files: &["nds"],
-    buttons: &BUTTONS,
-    own_screen: true,
-    settings: &SETTINGS,
-    help: "\
+fn scale_from_setting(v: i32) -> u32 {
+    SCALES.get(usize::try_from(v).unwrap_or(1)).copied().unwrap_or(2)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn tex_filter_from_setting(v: i32) -> TextureFilter {
+    match v {
+        1 => TextureFilter::Bilinear,
+        2 => TextureFilter::Anisotropic4x,
+        3 => TextureFilter::Anisotropic16x,
+        _ => TextureFilter::Nearest,
+    }
+}
+
+fn build_settings(gpu_names: &[String]) -> &'static [Setting] {
+    let mut gpu_choices: Vec<&'static str> = vec!["Automatic", "Software (CPU)"];
+    for name in gpu_names {
+        gpu_choices.push(name.clone().leak());
+    }
+    let settings = vec![
+        Setting {
+            name: "screen_layout",
+            label: "Screen layout",
+            values: Values::Choice(&[
+                "Vertical",
+                "Horizontal",
+                "Hybrid (Top)",
+                "Hybrid (Bottom)",
+                "Top only",
+                "Bottom only",
+            ]),
+            default: 0,
+            at_reset: false,
+            on_controls: false,
+            excludes: "",
+            per_game: false,
+        },
+        Setting {
+            name: "screen_gap",
+            label: "Screen gap",
+            values: Values::Choice(&["None", "Small (8 px)", "Medium (24 px)", "Large (48 px)"]),
+            default: 0,
+            at_reset: false,
+            on_controls: false,
+            excludes: "",
+            per_game: false,
+        },
+        Setting {
+            name: "render_scale",
+            label: "Render scale",
+            values: Values::Choice(&[
+                "1x (256x192)",
+                "2x (512x384)",
+                "3x (768x576)",
+                "4x (1024x768)",
+                "6x (1536x1152)",
+                "8x (2048x1536)",
+            ]),
+            default: 1, // 2x crisp default when GPU active
+            at_reset: false,
+            on_controls: false,
+            excludes: "",
+            per_game: false,
+        },
+        Setting {
+            name: "anti_aliasing",
+            label: "Anti-aliasing",
+            values: Values::Choice(&["Off", "FXAA"]),
+            default: 0,
+            at_reset: false,
+            on_controls: false,
+            excludes: "",
+            per_game: false,
+        },
+        Setting {
+            name: "tex_filter",
+            label: "Texture filtering",
+            values: Values::Choice(&["Nearest", "Bilinear", "Anisotropic 4x", "Anisotropic 16x"]),
+            default: 0,
+            at_reset: false,
+            on_controls: false,
+            excludes: "",
+            per_game: false,
+        },
+        Setting {
+            name: "gpu",
+            label: "GPU",
+            values: Values::Choice(gpu_choices.leak()),
+            default: 0,
+            at_reset: true,
+            on_controls: false,
+            excludes: "",
+            per_game: false,
+        },
+    ];
+    settings.leak()
+}
+
+const HELP: &str = "\
 Keys: arrows or W A S D, X (A), Z (B), S/E (X), A/Q (Y), 1 (L), 2 (R), Enter (Start), Backspace (Select)
-Touchscreen: click and drag on the bottom screen with the mouse
-Gamepad: D-pad or left stick, face buttons (A/B/X/Y), L1/R1 (L/R), Start, Select (Lid can be bound in Controls)",
-    load: |game, start| Ok(Box::new(Game::load(game, start)?)),
-};
+Touchscreen: click and drag on the bottom screen (big or small in Hybrid layouts)
+Gamepad: D-pad or left stick, face buttons (A/B/X/Y), L1/R1 (L/R), Start, Select (Lid can be bound in Controls)
+GPU: Automatic uses a hardware Vulkan GPU when available and falls back to the CPU software renderer.";
+
+/// Returns the lazily initialized [`Emulator`] metadata with detected Vulkan devices.
+pub fn emulator() -> &'static Emulator {
+    static EMULATOR: OnceLock<Emulator> = OnceLock::new();
+    EMULATOR.get_or_init(|| {
+        #[cfg(not(target_family = "wasm"))]
+        let device_names = {
+            let all = dsemu_vulkan::enumerate_devices().unwrap_or_default();
+            let best = dsemu_vulkan::best_hardware_device(&all).map(|d| d.name.clone());
+            let _ = BEST_GPU.set(best);
+            let names: Vec<String> = all.into_iter().map(|d| d.name).collect();
+            let _ = GPU_DEVICES.set(names.clone());
+            names
+        };
+        #[cfg(target_family = "wasm")]
+        let device_names: Vec<String> = Vec::new();
+
+        Emulator {
+            name: "dsemu",
+            version: env!("CARGO_PKG_VERSION"),
+            commit: option_env!("EMUFORGE_BUILD_COMMIT"),
+            files: &["nds"],
+            buttons: &BUTTONS,
+            own_screen: true,
+            settings: build_settings(&device_names),
+            help: HELP,
+            load: |game, start| Ok(Box::new(Game::load(game, start)?)),
+        }
+    })
+}
+
+/// The core as a front end takes it (libretro, headless test host, etc.).
+pub fn core() -> Core {
+    Core { emulator: emulator(), opens: Opens::Files }
+}
 
 /// Converts `forge-app` active-high button mask into DS active-low mask (`0` = pressed, `1` = released)
 /// plus `lid_closed`.
@@ -124,26 +246,115 @@ fn decode_buttons(held: u32) -> (u32, bool) {
     (active_low, lid_closed)
 }
 
+#[cfg(all(unix, not(target_family = "wasm")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SharingState {
+    Unknown,
+    On,
+    Off,
+}
+
 struct Game {
     nds: Nds,
     data: Vec<u8>,
     battery: Option<Vec<u8>>,
     layout: ScreenLayout,
     gap: u32,
+    render_scale: u32,
+    fxaa: bool,
+    #[cfg(not(target_family = "wasm"))]
+    tex_filter: TextureFilter,
+    #[cfg(not(target_family = "wasm"))]
+    vulkan: Option<VulkanRenderer>,
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    sharing: SharingState,
 }
 
 impl Game {
     fn load(game: &[u8], start: &Start) -> Result<Self, String> {
-        let game = forge_app::files::read_game_bytes(game, EMULATOR.files)?;
+        let game = forge_app::files::read_game_bytes(game, emulator().files)?;
         if game.len() < 0x200 {
             return Err("file is too small to be a Nintendo DS cartridge".into());
         }
         let mut nds = Nds::new();
         nds.load_rom(&game, None)?;
         let battery = nds.save_data().map(<[u8]>::to_vec);
+
         let layout = layout_from_setting(start.get(SETTING_LAYOUT).copied().unwrap_or(0));
         let gap = gap_from_setting(start.get(SETTING_GAP).copied().unwrap_or(0));
-        Ok(Self { nds, data: game, battery, layout, gap })
+        let render_scale = scale_from_setting(start.get(SETTING_SCALE).copied().unwrap_or(1));
+        let fxaa = start.get(SETTING_AA).copied().unwrap_or(0) != 0;
+
+        #[cfg(not(target_family = "wasm"))]
+        let tex_filter =
+            tex_filter_from_setting(start.get(SETTING_TEX_FILTER).copied().unwrap_or(0));
+
+        #[cfg(not(target_family = "wasm"))]
+        let vulkan = {
+            let gpu_choice = start.get(SETTING_GPU).copied().unwrap_or(0);
+            let target_device: Option<Option<String>> = match gpu_choice {
+                // Automatic: use best hardware Vulkan GPU if detected, else Software (CPU).
+                0 => BEST_GPU.get().and_then(|opt| opt.as_ref().map(|name| Some(name.clone()))),
+                // Software (CPU) explicitly selected.
+                1 => None,
+                // Specific Vulkan device name.
+                idx => usize::try_from(idx - 2)
+                    .ok()
+                    .and_then(|i| GPU_DEVICES.get()?.get(i).cloned())
+                    .map(Some),
+            };
+            if let Some(dev_name) = target_device {
+                let cfg = VulkanConfig { render_scale, tex_filter, fxaa };
+                match VulkanRenderer::new(dev_name.as_deref(), cfg) {
+                    Ok(vk) => Some(vk),
+                    Err(err) => {
+                        eprintln!("dsemu: Vulkan unavailable ({err}); using CPU software renderer");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+
+        Ok(Self {
+            nds,
+            data: game,
+            battery,
+            layout,
+            gap,
+            render_scale,
+            fxaa,
+            #[cfg(not(target_family = "wasm"))]
+            tex_filter,
+            #[cfg(not(target_family = "wasm"))]
+            vulkan,
+            #[cfg(all(unix, not(target_family = "wasm")))]
+            sharing: SharingState::Unknown,
+        })
+    }
+
+    fn active_render_scale(&self) -> u32 {
+        #[cfg(not(target_family = "wasm"))]
+        if self.vulkan.is_some() {
+            return self.render_scale;
+        }
+        1
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn apply_vulkan_config(&mut self) {
+        if let Some(vk) = self.vulkan.as_mut() {
+            let cfg = VulkanConfig {
+                render_scale: self.render_scale,
+                tex_filter: self.tex_filter,
+                fxaa: self.fxaa,
+            };
+            if let Err(err) = vk.set_config(cfg) {
+                eprintln!("dsemu: Vulkan config update failed ({err}); falling back to CPU");
+                self.vulkan = None;
+            }
+        }
     }
 }
 
@@ -157,6 +368,18 @@ impl Console for Game {
     }
 
     fn about(&self) -> (&'static str, String) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(vk) = &self.vulkan {
+            return (
+                "Renderer",
+                format!(
+                    "{} (Vulkan {}x, {})",
+                    vk.device_info().name,
+                    self.render_scale,
+                    self.nds.save_label()
+                ),
+            );
+        }
         ("Save", self.nds.save_label())
     }
 
@@ -165,9 +388,10 @@ impl Console for Game {
     }
 
     fn set_pointer(&mut self, pointer: Pointer) {
+        let scale = self.active_render_scale();
         if pointer.buttons[0]
             && let Some((px, py)) = pointer.dot
-            && let Some((tx, ty)) = self.layout.map_touch_pixel(self.gap, px, py)
+            && let Some((tx, ty)) = self.layout.map_touch_pixel_scaled(self.gap, scale, px, py)
         {
             self.nds.touch_screen(u16::from(tx), u16::from(ty));
         } else {
@@ -179,7 +403,22 @@ impl Console for Game {
         let (key_mask, lid_closed) = decode_buttons(input[0].buttons);
         self.nds.set_keys(key_mask);
         self.nds.set_lid_closed(lid_closed);
-        self.nds.run_frame();
+
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(vk) = self.vulkan.as_mut() {
+            self.nds.run_frame_with_hw(vk);
+            if let Some(err) = vk.take_error() {
+                eprintln!("dsemu: Vulkan frame error ({err}); falling back to CPU");
+                self.vulkan = None;
+            }
+        } else {
+            self.nds.run_frame();
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.nds.run_frame();
+        }
+
         if self.nds.save_dirty() {
             self.nds.clear_save_dirty();
             self.battery = self.nds.save_data().map(<[u8]>::to_vec);
@@ -189,10 +428,77 @@ impl Console for Game {
 
     fn reset(&mut self) -> bool {
         self.nds.reset();
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(vk) = self.vulkan.as_mut() {
+            use dsemu_core::gpu::hw::HwGraphicsBackend;
+            vk.reset();
+        }
         self.nds.setup_direct_boot().is_ok()
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(vk) = self.vulkan.as_mut() {
+            #[cfg(unix)]
+            {
+                if self.sharing == SharingState::Unknown {
+                    let info = vk.device_info();
+                    let ok = vk.supports_sharing()
+                        && screen
+                            .sharing()
+                            .is_some_and(|s| s.accepts(info.device_uuid, info.driver_uuid));
+                    self.sharing = if ok { SharingState::On } else { SharingState::Off };
+                }
+                if self.sharing == SharingState::On {
+                    match vk.present_shared(self.layout, self.gap) {
+                        Ok(shared) => {
+                            let import_ok = if !shared.new_buffers.is_empty() {
+                                let converted: Vec<SharedBuffer> = shared
+                                    .new_buffers
+                                    .into_iter()
+                                    .map(|b| SharedBuffer {
+                                        id: b.id,
+                                        memory: b.memory,
+                                        allocation: b.allocation,
+                                        size: b.size,
+                                        dedicated: b.dedicated,
+                                        ready: b.ready,
+                                        released: b.released,
+                                    })
+                                    .collect();
+                                screen.share(converted).is_ok()
+                            } else {
+                                true
+                            };
+                            if import_ok
+                                && screen
+                                    .shared(SharedPicture {
+                                        id: shared.id,
+                                        size: shared.size,
+                                        offset: shared.offset,
+                                        stride: shared.stride,
+                                    })
+                                    .is_ok()
+                            {
+                                return Ok(());
+                            }
+                            vk.stop_sharing();
+                            self.sharing = SharingState::Off;
+                        }
+                        Err(_) => {
+                            vk.stop_sharing();
+                            self.sharing = SharingState::Off;
+                        }
+                    }
+                }
+            }
+
+            let (w, h) = vk.output_dimensions(self.layout, self.gap);
+            let into = screen.pixels(w, h);
+            vk.present_pixels(self.layout, self.gap, into).map_err(|e| e.message)?;
+            return Ok(());
+        }
+
         let (w, h) = self.layout.dimensions(self.gap);
         let into = screen.pixels(w, h);
         self.nds.composite_rgba(self.layout, self.gap, into);
@@ -220,6 +526,23 @@ impl Console for Game {
         match setting {
             SETTING_LAYOUT => self.layout = layout_from_setting(value),
             SETTING_GAP => self.gap = gap_from_setting(value),
+            SETTING_SCALE => {
+                self.render_scale = scale_from_setting(value);
+                #[cfg(not(target_family = "wasm"))]
+                self.apply_vulkan_config();
+            }
+            SETTING_AA => {
+                self.fxaa = value != 0;
+                #[cfg(not(target_family = "wasm"))]
+                self.apply_vulkan_config();
+            }
+            SETTING_TEX_FILTER => {
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    self.tex_filter = tex_filter_from_setting(value);
+                    self.apply_vulkan_config();
+                }
+            }
             _ => {}
         }
     }
@@ -230,6 +553,11 @@ impl Console for Game {
 
     fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
         self.nds.load_state(state)?;
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(vk) = self.vulkan.as_mut() {
+            use dsemu_core::gpu::hw::HwGraphicsBackend;
+            vk.reset();
+        }
         self.nds.clear_save_dirty();
         self.battery = self.nds.save_data().map(<[u8]>::to_vec);
         Ok(())
@@ -249,9 +577,6 @@ impl Console for Game {
     }
 }
 
-/// The core as a front end takes it (libretro, headless test host, etc.).
-pub static CORE: Core = Core { emulator: &EMULATOR, opens: Opens::Files };
-
 /// Desktop integration (id, icon, `.desktop` entry).
 pub const DESKTOP: forge_app::desktop::App = forge_app::desktop::App {
     id: "dsemu",
@@ -263,7 +588,7 @@ pub const DESKTOP: forge_app::desktop::App = forge_app::desktop::App {
 #[cfg(not(target_os = "android"))]
 pub fn main() -> std::process::ExitCode {
     forge_app::desktop::set(DESKTOP);
-    forge_app::standalone::main(&EMULATOR)
+    forge_app::standalone::main(emulator())
 }
 
 /// Android entry point (`NativeActivity`).
@@ -271,7 +596,7 @@ pub fn main() -> std::process::ExitCode {
 #[allow(unsafe_code, reason = "the activity finds the app by this name")]
 #[unsafe(no_mangle)]
 fn android_main(app: forge_app::standalone::AndroidApp) {
-    forge_app::standalone::android_main(&EMULATOR, app);
+    forge_app::standalone::android_main(emulator(), app);
 }
 
 #[cfg(test)]
