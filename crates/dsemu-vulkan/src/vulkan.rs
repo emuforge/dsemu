@@ -5,7 +5,7 @@
 //! with no compile-time SDK link dependency.
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, c_char};
 use std::ptr::NonNull;
 use std::slice;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -124,7 +124,7 @@ fn shared_instance() -> Result<Arc<VkInstance>, Error> {
             })
         };
 
-        let mut exts: Vec<*const i8> = Vec::new();
+        let mut exts: Vec<*const c_char> = Vec::new();
         let mut flags = vk::InstanceCreateFlags::empty();
         let portability = ash::khr::portability_enumeration::NAME;
         if has_ext(portability) {
@@ -819,7 +819,7 @@ impl VkContext {
             })
         };
 
-        let mut enabled_exts: Vec<*const i8> = Vec::new();
+        let mut enabled_exts: Vec<*const c_char> = Vec::new();
         let portability_subset = c"VK_KHR_portability_subset";
         if has_dev_ext(portability_subset) {
             enabled_exts.push(portability_subset.as_ptr());
