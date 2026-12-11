@@ -251,6 +251,36 @@ impl TexParams {
     }
 }
 
+const RECIP_Z_LUT: [i32; 257] = {
+    let mut t = [0i32; 257];
+    let mut i = 1usize;
+    while i <= 256 {
+        t[i] = (1 << 22) / (i as i32);
+        i += 1;
+    }
+    t
+};
+
+const RECIP_U32_LUT: [u64; 257] = {
+    let mut t = [0u64; 257];
+    let mut i = 1usize;
+    while i <= 256 {
+        t[i] = (1u64 << 32) / (i as u64);
+        i += 1;
+    }
+    t
+};
+
+const RECIP_SLOPE_LUT: [i32; 193] = {
+    let mut t = [0i32; 193];
+    let mut i = 1usize;
+    while i <= 192 {
+        t[i] = (1 << 18) / (i as i32);
+        i += 1;
+    }
+    t
+};
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Interpolator<const DIR: usize> {
     x0: i32,
@@ -261,9 +291,10 @@ struct Interpolator<const DIR: usize> {
     linear: bool,
     wbuffer: bool,
     xrecip_z: i32,
-    w0n: i32,
-    w0d: i32,
-    w1d: i32,
+    xdiff_recip: u64,
+    w0n_shl: u32,
+    w_diff: i32,
+    den_base: i32,
     yfactor: u32,
 }
 
@@ -274,22 +305,51 @@ impl<const DIR: usize> Interpolator<DIR> {
         self.xdiff = x1.wrapping_sub(x0);
         self.wbuffer = wbuffer;
 
-        self.xrecip_z = if self.xdiff != 0 { (1 << 22) / self.xdiff } else { 0 };
-
         let mask = if DIR != 0 { 0x7E } else { 0x7F };
         self.linear = (w0 == w1) && ((w0 & mask) == 0) && ((w1 & mask) == 0);
 
+        if self.xdiff != 0 {
+            let xd = self.xdiff as u32;
+            self.xrecip_z = if !wbuffer {
+                if xd <= 256 { RECIP_Z_LUT[xd as usize] } else { (1 << 22) / self.xdiff }
+            } else {
+                0
+            };
+            self.xdiff_recip = if self.linear && self.xdiff > 0 {
+                if xd <= 256 { RECIP_U32_LUT[xd as usize] } else { (1u64 << 32) / u64::from(xd) }
+            } else {
+                0
+            };
+        } else {
+            self.xrecip_z = 0;
+            self.xdiff_recip = 0;
+        }
+
+        let (w0n, w0d, w1d);
         if DIR != 0 {
-            self.w0n = w0 >> 1;
-            self.w0d = (w0 + ((w0 & !w1) & 1)) >> 1;
-            self.w1d = w1 >> 1;
+            w0n = w0 >> 1;
+            w0d = (w0 + ((w0 & !w1) & 1)) >> 1;
+            w1d = w1 >> 1;
             self.shift = 9;
         } else {
-            self.w0n = w0;
-            self.w0d = w0;
-            self.w1d = w1;
+            w0n = w0;
+            w0d = w0;
+            w1d = w1;
             self.shift = 8;
         }
+        self.w0n_shl = (w0n as u32).wrapping_shl(self.shift);
+        self.w_diff = w0d.wrapping_sub(w1d);
+        self.den_base = self.xdiff.wrapping_mul(w1d);
+    }
+
+    #[inline(always)]
+    fn calc_yfactor(&self, rx: i32) -> u32 {
+        let num = (rx as u32).wrapping_mul(self.w0n_shl);
+        let den = self.den_base.wrapping_add(rx.wrapping_mul(self.w_diff)) as u32;
+        if den == 0 {
+            return 0;
+        }
+        num / den
     }
 
     #[inline(always)]
@@ -297,11 +357,7 @@ impl<const DIR: usize> Interpolator<DIR> {
         let rx = x.wrapping_sub(self.x0);
         self.x = rx;
         if self.xdiff != 0 && (!self.linear || self.wbuffer) {
-            let num = ((rx.wrapping_mul(self.w0n)) as u32).wrapping_shl(self.shift);
-            let den = (rx.wrapping_mul(self.w0d))
-                .wrapping_add(self.xdiff.wrapping_sub(rx).wrapping_mul(self.w1d))
-                as u32;
-            self.yfactor = num.checked_div(den).unwrap_or(0);
+            self.yfactor = self.calc_yfactor(rx);
         }
     }
 
@@ -311,11 +367,7 @@ impl<const DIR: usize> Interpolator<DIR> {
         let rx = x.wrapping_sub(self.x0);
         self.x = rx;
         if self.wbuffer && self.xdiff != 0 {
-            let num = ((rx.wrapping_mul(self.w0n)) as u32).wrapping_shl(self.shift);
-            let den = (rx.wrapping_mul(self.w0d))
-                .wrapping_add(self.xdiff.wrapping_sub(rx).wrapping_mul(self.w1d))
-                as u32;
-            self.yfactor = num.checked_div(den).unwrap_or(0);
+            self.yfactor = self.calc_yfactor(rx);
         }
     }
 
@@ -323,12 +375,19 @@ impl<const DIR: usize> Interpolator<DIR> {
     #[inline(always)]
     fn compute_yfactor_deferred(&mut self) {
         if !self.wbuffer && !self.linear && self.xdiff != 0 {
-            let rx = self.x;
-            let num = ((rx.wrapping_mul(self.w0n)) as u32).wrapping_shl(self.shift);
-            let den = (rx.wrapping_mul(self.w0d))
-                .wrapping_add(self.xdiff.wrapping_sub(rx).wrapping_mul(self.w1d))
-                as u32;
-            self.yfactor = num.checked_div(den).unwrap_or(0);
+            self.yfactor = self.calc_yfactor(self.x);
+        }
+    }
+
+    #[inline(always)]
+    fn div_by_xdiff(&self, num: i64) -> i32 {
+        if self.xdiff > 0 && (num as u64) < (1u64 << 32) {
+            let n = num as u32;
+            let d = self.xdiff as u32;
+            let q = ((u64::from(n) * self.xdiff_recip) >> 32) as u32;
+            (q + u32::from(n - q.wrapping_mul(d) >= d)) as i32
+        } else {
+            (num / i64::from(self.xdiff)) as i32
         }
     }
 
@@ -347,12 +406,9 @@ impl<const DIR: usize> Interpolator<DIR> {
                 y1.wrapping_add((d.wrapping_mul(inv) >> self.shift) as i32)
             }
         } else if y0 < y1 {
-            y0.wrapping_add((i64::from(y1 - y0) * i64::from(self.x) / i64::from(self.xdiff)) as i32)
+            y0.wrapping_add(self.div_by_xdiff(i64::from(y1 - y0) * i64::from(self.x)))
         } else {
-            y1.wrapping_add(
-                (i64::from(y0 - y1) * i64::from(self.xdiff - self.x) / i64::from(self.xdiff))
-                    as i32,
-            )
+            y1.wrapping_add(self.div_by_xdiff(i64::from(y0 - y1) * i64::from(self.xdiff - self.x)))
         }
     }
 
@@ -488,7 +544,9 @@ impl<const SIDE: usize> Slope<SIDE> {
         } else if self.ylen == self.xlen && self.xlen != 1 {
             self.increment = 0x4_0000;
         } else {
-            let yrecip = (1 << 18) / self.ylen;
+            let yl = self.ylen as u32;
+            let yrecip =
+                if yl <= 192 { RECIP_SLOPE_LUT[yl as usize] } else { (1 << 18) / self.ylen };
             let mut inc = (x1 - x0).wrapping_mul(yrecip);
             if inc < 0 {
                 inc = -inc;
@@ -678,16 +736,23 @@ struct FastSpan {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PolyYBounds {
-    y_top: i16,
     y_bottom: i16,
     is_shadow_mask: bool,
 }
+
+const BUCKET_NONE: u16 = 0xFFFF;
 
 /// Hardware-accurate single-threaded software 3D rasterizer (256x192, 6-bit RGB + 5-bit alpha).
 #[derive(Clone)]
 pub struct SoftRenderer3d {
     polygon_list: Box<[RendererPolygon; 2048]>,
     poly_bounds: Box<[PolyYBounds; 2048]>,
+    y_bucket_head: [u16; 192],
+    y_bucket_tail: [u16; 192],
+    y_bucket_next: Box<[u16; 2048]>,
+    active_polys: Box<[u16; 2048]>,
+    active_scratch: Box<[u16; 2048]>,
+    active_len: usize,
     color_buffer: Box<[u32; BUFFER_SIZE * 2]>,
     depth_buffer: Box<[u32; BUFFER_SIZE * 2]>,
     attr_buffer: Box<[u32; BUFFER_SIZE * 2]>,
@@ -711,6 +776,12 @@ impl SoftRenderer3d {
         Self {
             polygon_list: Box::new([RendererPolygon::default(); 2048]),
             poly_bounds: Box::new([PolyYBounds::default(); 2048]),
+            y_bucket_head: [BUCKET_NONE; 192],
+            y_bucket_tail: [BUCKET_NONE; 192],
+            y_bucket_next: Box::new([BUCKET_NONE; 2048]),
+            active_polys: Box::new([0u16; 2048]),
+            active_scratch: Box::new([0u16; 2048]),
+            active_len: 0,
             color_buffer: Box::new([0u32; BUFFER_SIZE * 2]),
             depth_buffer: Box::new([0u32; BUFFER_SIZE * 2]),
             attr_buffer: Box::new([0u32; BUFFER_SIZE * 2]),
@@ -1833,6 +1904,8 @@ impl SoftRenderer3d {
         let flat_vr = u32::from((span.rl >> 3) as u8);
         let flat_vg = u32::from((span.gl >> 3) as u8);
         let flat_vb = u32::from((span.bl >> 3) as u8);
+        let flat_white = flat_color && flat_vr == 63 && flat_vg == 63 && flat_vb == 63;
+        let flat_untex_color = flat_vr | (flat_vg << 8) | (flat_vb << 16) | (span.polyalpha << 24);
         let attr_opaque = span.polyattr | edge;
         let mut x = x_start;
 
@@ -1860,17 +1933,15 @@ impl SoftRenderer3d {
                 interp_x.compute_yfactor_deferred();
             }
 
-            let (r, g, b, a) = if TEX_FMT == 0 {
-                let (vr, vg, vb) = if flat_color {
-                    (flat_vr, flat_vg, flat_vb)
+            let (color, a) = if TEX_FMT == 0 {
+                if flat_color {
+                    (flat_untex_color, span.polyalpha)
                 } else {
-                    (
-                        u32::from((interp_x.interpolate(span.rl, span.rr) >> 3) as u8),
-                        u32::from((interp_x.interpolate(span.gl, span.gr) >> 3) as u8),
-                        u32::from((interp_x.interpolate(span.bl, span.br) >> 3) as u8),
-                    )
-                };
-                (vr, vg, vb, span.polyalpha)
+                    let vr = u32::from((interp_x.interpolate(span.rl, span.rr) >> 3) as u8);
+                    let vg = u32::from((interp_x.interpolate(span.gl, span.gr) >> 3) as u8);
+                    let vb = u32::from((interp_x.interpolate(span.bl, span.br) >> 3) as u8);
+                    (vr | (vg << 8) | (vb << 16) | (span.polyalpha << 24), span.polyalpha)
+                }
             } else {
                 let s = interp_x.interpolate(span.sl, span.sr) as i16;
                 let t = interp_x.interpolate(span.tl, span.tr) as i16;
@@ -1884,27 +1955,30 @@ impl SoftRenderer3d {
                     x += 1;
                     continue;
                 }
-                let (vr, vg, vb) = if flat_color {
-                    (flat_vr, flat_vg, flat_vb)
-                } else {
-                    (
-                        u32::from((interp_x.interpolate(span.rl, span.rr) >> 3) as u8),
-                        u32::from((interp_x.interpolate(span.gl, span.gr) >> 3) as u8),
-                        u32::from((interp_x.interpolate(span.bl, span.br) >> 3) as u8),
-                    )
-                };
                 let tr = C5TO6[(tcolor & 0x1F) as usize];
                 let tg = C5TO6[((tcolor >> 5) & 0x1F) as usize];
                 let tb = C5TO6[((tcolor >> 10) & 0x1F) as usize];
-                (
-                    ((tr + 1) * (vr + 1) - 1) >> 6,
-                    ((tg + 1) * (vg + 1) - 1) >> 6,
-                    ((tb + 1) * (vb + 1) - 1) >> 6,
-                    a,
-                )
+                let (r, g, b) = if flat_white {
+                    (tr, tg, tb)
+                } else if flat_color {
+                    (
+                        ((tr + 1) * (flat_vr + 1) - 1) >> 6,
+                        ((tg + 1) * (flat_vg + 1) - 1) >> 6,
+                        ((tb + 1) * (flat_vb + 1) - 1) >> 6,
+                    )
+                } else {
+                    let vr = u32::from((interp_x.interpolate(span.rl, span.rr) >> 3) as u8);
+                    let vg = u32::from((interp_x.interpolate(span.gl, span.gr) >> 3) as u8);
+                    let vb = u32::from((interp_x.interpolate(span.bl, span.br) >> 3) as u8);
+                    (
+                        ((tr + 1) * (vr + 1) - 1) >> 6,
+                        ((tg + 1) * (vg + 1) - 1) >> 6,
+                        ((tb + 1) * (vb + 1) - 1) >> 6,
+                    )
+                };
+                (r | (g << 8) | (b << 16) | (a << 24), a)
             };
 
-            let color = r | (g << 8) | (b << 16) | (a << 24);
             if a == 31 {
                 self.depth_buffer[pixeladdr] = z as u32;
                 self.color_buffer[pixeladdr] = color;
@@ -1927,16 +2001,64 @@ impl SoftRenderer3d {
         }
     }
 
-    fn render_scanline(&mut self, gpu3d: &Gpu3d, vram: &Vram, y: i32, npolys: usize) {
+    fn render_scanline(&mut self, gpu3d: &Gpu3d, vram: &Vram, y: i32) {
         let y16 = y as i16;
-        for i in 0..npolys {
-            let b = self.poly_bounds[i];
-            if y16 >= b.y_top && (y16 < b.y_bottom || (y16 == b.y_top && b.y_bottom == b.y_top)) {
-                if b.is_shadow_mask {
-                    self.render_shadow_mask_scanline(gpu3d, i, y);
-                } else {
-                    self.render_polygon_scanline(gpu3d, vram, i, y);
+        let head = self.y_bucket_head[y as usize];
+        if head == BUCKET_NONE {
+            let mut out = 0usize;
+            for idx_pos in 0..self.active_len {
+                let pi = self.active_polys[idx_pos];
+                let b = self.poly_bounds[pi as usize];
+                if y16 < b.y_bottom {
+                    self.active_polys[out] = pi;
+                    out += 1;
                 }
+            }
+            self.active_len = out;
+        } else {
+            let mut a = 0usize;
+            let a_len = self.active_len;
+            let mut b_cur = head;
+            let mut out = 0usize;
+            while a < a_len && b_cur != BUCKET_NONE {
+                let pa = self.active_polys[a];
+                if y16 >= self.poly_bounds[pa as usize].y_bottom {
+                    a += 1;
+                    continue;
+                }
+                if pa < b_cur {
+                    self.active_scratch[out] = pa;
+                    out += 1;
+                    a += 1;
+                } else {
+                    self.active_scratch[out] = b_cur;
+                    out += 1;
+                    b_cur = self.y_bucket_next[b_cur as usize];
+                }
+            }
+            while a < a_len {
+                let pa = self.active_polys[a];
+                if y16 < self.poly_bounds[pa as usize].y_bottom {
+                    self.active_scratch[out] = pa;
+                    out += 1;
+                }
+                a += 1;
+            }
+            while b_cur != BUCKET_NONE {
+                self.active_scratch[out] = b_cur;
+                out += 1;
+                b_cur = self.y_bucket_next[b_cur as usize];
+            }
+            core::mem::swap(&mut self.active_polys, &mut self.active_scratch);
+            self.active_len = out;
+        }
+
+        for idx_pos in 0..self.active_len {
+            let i = self.active_polys[idx_pos] as usize;
+            if self.poly_bounds[i].is_shadow_mask {
+                self.render_shadow_mask_scanline(gpu3d, i, y);
+            } else {
+                self.render_polygon_scanline(gpu3d, vram, i, y);
             }
         }
     }
@@ -2192,25 +2314,37 @@ impl SoftRenderer3d {
     }
 
     fn render_polygons(&mut self, gpu3d: &Gpu3d, vram: &Vram) {
+        self.y_bucket_head.fill(BUCKET_NONE);
+        self.y_bucket_tail.fill(BUCKET_NONE);
+        self.active_len = 0;
+
         let mut j = 0usize;
         for i in 0..gpu3d.render_num_polygons {
             let poly_idx = gpu3d.render_polygon_ram[i] as usize;
             let poly = &gpu3d.polygon_ram[poly_idx];
-            if poly.degenerate {
+            if poly.degenerate || poly.y_top >= 192 || (poly.y_bottom <= 0 && poly.y_top != 0) {
                 continue;
             }
             Self::setup_polygon(gpu3d, &mut self.polygon_list[j], poly_idx);
-            self.poly_bounds[j] = PolyYBounds {
-                y_top: poly.y_top as i16,
-                y_bottom: poly.y_bottom as i16,
-                is_shadow_mask: poly.is_shadow_mask,
-            };
+            self.poly_bounds[j] =
+                PolyYBounds { y_bottom: poly.y_bottom as i16, is_shadow_mask: poly.is_shadow_mask };
+            let start_y = poly.y_top.clamp(0, 191) as usize;
+            let j16 = j as u16;
+            self.y_bucket_next[j] = BUCKET_NONE;
+            if self.y_bucket_head[start_y] == BUCKET_NONE {
+                self.y_bucket_head[start_y] = j16;
+                self.y_bucket_tail[start_y] = j16;
+            } else {
+                let tail = self.y_bucket_tail[start_y] as usize;
+                self.y_bucket_next[tail] = j16;
+                self.y_bucket_tail[start_y] = j16;
+            }
             j += 1;
         }
 
-        self.render_scanline(gpu3d, vram, 0, j);
+        self.render_scanline(gpu3d, vram, 0);
         for y in 1..192 {
-            self.render_scanline(gpu3d, vram, y as i32, j);
+            self.render_scanline(gpu3d, vram, y as i32);
             self.scanline_final_pass(gpu3d, y - 1);
         }
         self.scanline_final_pass(gpu3d, 191);
