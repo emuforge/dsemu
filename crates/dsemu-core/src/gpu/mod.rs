@@ -311,6 +311,7 @@ pub struct Gpu {
     scratch_b: [u32; SCREEN_WIDTH],
     // Lazily allocated layered 2D frame packet used only when a hardware backend is active.
     hw_frame: Option<Box<HwFrame2d>>,
+    hw_frame_finished: bool,
 }
 
 impl Default for Gpu {
@@ -360,6 +361,7 @@ impl Gpu {
             scratch_a: [0; SCREEN_WIDTH],
             scratch_b: [0; SCREEN_WIDTH],
             hw_frame: None,
+            hw_frame_finished: false,
         };
         gpu.reset();
         gpu
@@ -398,6 +400,7 @@ impl Gpu {
         if let Some(hw_frame) = self.hw_frame.as_mut() {
             hw_frame.reset();
         }
+        self.hw_frame_finished = false;
     }
 
     /// Updates `POWCNT1` GPU enable and screen-swap bits.
@@ -502,6 +505,7 @@ impl Gpu {
         self.screens_enabled = (power_control9 & 1) != 0;
         self.run_fifo = self.uses_display_fifo() || has_disp_fifo_dma;
         self.total_scanlines = 0;
+        self.hw_frame_finished = false;
         if hw.is_some() && self.hw_frame.is_none() {
             self.hw_frame = Some(Box::new(HwFrame2d::new()));
         }
@@ -517,7 +521,7 @@ impl Gpu {
     pub fn start_scanline_with_hw<'a>(
         &mut self,
         line: u32,
-        mut hw: Option<&mut (dyn HwGraphicsBackend + 'a)>,
+        hw: Option<&mut (dyn HwGraphicsBackend + 'a)>,
     ) -> GpuAction {
         let mut act = GpuAction::default();
 
@@ -547,7 +551,7 @@ impl Gpu {
             if (self.capture_cnt & (1 << 31)) != 0 {
                 self.capture_enable = true;
             }
-            if let Some(backend) = hw.as_deref_mut() {
+            if let Some(backend) = hw {
                 let hw_frame = self.hw_frame.get_or_insert_with(|| Box::new(HwFrame2d::new()));
                 if self.capture_enable {
                     hw_frame.capture = HwCaptureInfo::from_regs(
@@ -570,7 +574,14 @@ impl Gpu {
             self.disp_fifo_read_ptr = 0;
             self.disp_fifo_write_ptr = 0;
 
-            if hw.is_none() {
+            if let Some(backend) = hw {
+                // Active display (lines 0..191) is complete and `post3d` still holds this
+                // frame's 3D image (before VCOUNT 215 renders the next frame's 3D scene).
+                if let Some(hw_frame) = self.hw_frame.as_ref() {
+                    backend.finish_frame(hw_frame, &self.vram);
+                }
+                self.hw_frame_finished = true;
+            } else {
                 self.rend3d.finish_rendering(&self.gpu3d);
             }
 
@@ -689,9 +700,12 @@ impl Gpu {
         self.back_buffer ^= 1;
         self.total_scanlines = lines;
         if let Some(backend) = hw {
-            if let Some(hw_frame) = self.hw_frame.as_ref() {
+            if !self.hw_frame_finished
+                && let Some(hw_frame) = self.hw_frame.as_ref()
+            {
                 backend.finish_frame(hw_frame, &self.vram);
             }
+            self.hw_frame_finished = false;
             if self.gpu3d.abort_frame {
                 self.gpu3d.abort_frame = false;
             }

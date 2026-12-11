@@ -295,6 +295,9 @@ void main() {
     bool wireframe = (poly.flags & 2u) != 0u;
 
     vec3 vc = clamp(vColor, 0.0, 63.0);
+    if (u.tex_filter == 0u) {
+        vc = floor(vc);
+    }
     float vr_orig = vc.r;
 
     if (blendmode == 2u) {
@@ -320,14 +323,19 @@ void main() {
     if (tex_fmt != 0u) {
         vec4 tex = sample_texture(poly.tex_param, poly.tex_palette, tex_fmt, vTexCoord);
         if ((blendmode & 1u) != 0u) {
-            // Decal mode
-            float ta = tex.a / 31.0;
-            rgb = mix(vc, tex.rgb, ta);
+            // Decal mode (exact DS integer formula when Nearest)
+            if (tex.a <= 0.001) {
+                rgb = vc;
+            } else if (tex.a >= 30.999) {
+                rgb = tex.rgb;
+            } else {
+                rgb = floor((tex.rgb * tex.a + vc * (31.0 - tex.a)) / 32.0);
+            }
             a = float(polyalpha);
         } else {
-            // Modulate mode: ((tr + 1) * (vr + 1) - 1) / 64
-            rgb = clamp(((tex.rgb + 1.0) * (vc + 1.0) - 1.0) / 64.0, 0.0, 63.0);
-            a = clamp(((tex.a + 1.0) * (float(polyalpha) + 1.0) - 1.0) / 32.0, 0.0, 31.0);
+            // Modulate mode: exact DS ((tr + 1) * (vr + 1) - 1) >> 6 and >> 5
+            rgb = clamp(floor(((tex.rgb + 1.0) * (vc + 1.0) - 1.0) / 64.0), 0.0, 63.0);
+            a = clamp(floor(((tex.a + 1.0) * (float(polyalpha) + 1.0) - 1.0) / 32.0), 0.0, 31.0);
         }
     } else {
         rgb = vc;
@@ -350,7 +358,7 @@ void main() {
     }
 
     // Alpha test (DS discards alpha == 0 always, and <= alpha_ref when DISP3DCNT bit 2 is set).
-    uint a_int = uint(round(a));
+    uint a_int = uint(clamp(floor(a + 0.001), 0.0, 31.0));
     if (a_int == 0u) {
         discard;
     }
@@ -359,7 +367,7 @@ void main() {
     }
 
     // Output 6-bit RGB normalized to 0..1 and 5-bit alpha normalized to 0..1.
-    outColor = vec4(rgb / 63.0, float(a_int) / 31.0);
+    outColor = vec4(clamp(rgb, 0.0, 63.0) / 63.0, float(a_int) / 31.0);
 
     // Pack attribute: bits 0..5 = poly_id, bit 6 = fog enable, bit 7 = opaque polygon, bit 8 = has color.
     uint fog_bit = ((poly.attr & (1u << 15)) != 0u) ? (1u << 6) : 0u;

@@ -12,16 +12,19 @@ on dsemu belongs in its compatibility database on emuforge.org, and never here.
 | Built-in BIOS & SPI Firmware | working | Pure-Rust FreeBIOS generator (BSD-2-Clause, byte-identical to melonDS) + generated `dsemu` SPI firmware + direct boot |
 | Slot-1 Cartridges & Saves | working | Retail ROM (KEY1/KEY2), EEPROM (512 B, 8 KB, 64 KB, 128 KB), Flash (256 KB-1 MB), IR wrapper; NAND saves not implemented |
 | 2D Graphics (Engines A & B) | working | Software `GPU2D`, VRAM banks A-I with coherent flat mirrors, RGB18 palette and OAM sprite caches, display capture, blending, windows, mosaic |
-| 3D Graphics (Geometry + Rasterizer) | working | Full `GPU3D` geometry engine, GXFIFO, matrix stack, lighting, clipping, and `SoftRenderer3d` behind `Gpu3dRenderer` trait |
+| 3D Graphics (Geometry + Rasterizer) | working | Full `GPU3D` geometry engine, GXFIFO, matrix stack, lighting, clipping, `SoftRenderer3d` (CPU standard), and `dsemu-vulkan` uber-shader Vulkan renderer (1x-8x, FXAA, bilinear/anisotropic 4x/16x, hi-res `DISPCAPCNT` dual-screen 3D) |
 | Audio (16-channel SPU) | working | PCM8, PCM16, IMA-ADPCM, PSG, Noise, 2 capture units, deterministic 48 kHz resampler |
 | Input (Buttons + Touchscreen + Lid) | working | Full DS buttons, configurable lid switch (unbound by default), pointer-mapped bottom touchscreen; microphone is a silent stub (`0x800`) |
 | Savestates | working | Deterministic versioned `forge-state` snapshots verified with `dsemu-lab steady` |
 
 ## The app and tools
 
-- `apps/dsemu`: standalone `forge-app` desktop frontend with vertical/horizontal/single-screen
-  layouts, configurable screen gap, mouse-to-touchscreen mapping, savestates, battery save
-  persistence, controls menu, and Linux desktop metadata (`packaging/linux/`).
+- `apps/dsemu`: standalone `forge-app` desktop frontend with GPU-first Vulkan rendering (automatic
+  GPU selection with zero-copy Vulkan-to-OpenGL sharing and CPU software fallback), Vertical,
+  Horizontal, Hybrid Top, Hybrid Bottom, and single-screen layouts, configurable screen gap,
+  1x-8x render scale, FXAA, nearest/bilinear/anisotropic texture filtering, scaled multi-rect
+  touchscreen mapping, savestates, battery save persistence, controls menu, and Linux desktop
+  metadata (`packaging/linux/`).
 - `apps/dsemu-libretro`: libretro core via `forge-libretro`, verified with `forge-libretro-check`.
 - `apps/dsemu-dev`: headless developer CLI (`run` for lockstep state/framebuffer hashes and PPM
   dumps, `bench` for FPS profiling).

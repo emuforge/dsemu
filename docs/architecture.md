@@ -5,7 +5,8 @@
 ## Workspace Layout
 
 - `crates/dsemu-core`: Safe Rust (`#![forbid(unsafe_code)]`) Nintendo DS (NTR) emulator core.
-- `apps/dsemu`: Standalone desktop application built on `forge-app` (dual-screen layouts, touchscreen pointer mapping, gamepad/keyboard input, savestates).
+- `crates/dsemu-vulkan`: Lean uber-shader Vulkan 3D rasterizer, layered 2D/3D screen compositor, hi-res `DISPCAPCNT` capture tracker, layout/FXAA presenter, and Unix zero-copy `Screen::share` buffer ring (`ash`).
+- `apps/dsemu`: Standalone desktop application built on `forge-app` (GPU-first Vulkan with CPU fallback, Vertical/Horizontal/Hybrid/single layouts, touchscreen pointer mapping, gamepad/keyboard input, savestates).
 - `apps/dsemu-libretro`: Libretro core built on `forge-libretro`.
 - `apps/dsemu-dev`: Developer CLI for lockstep verification, frame dumps, and benchmarking.
 - `apps/dsemu-lab`: Automated ROM sweep and determinism runner built on `forge-sweep`.
@@ -21,7 +22,7 @@
 ## Internal Boundaries
 
 - **`ArmBus` and `CpuBackend` (`arm`):** Decouples CPU execution from bus and memory details.
-- **`Gpu3dRenderer` (`gpu::gpu3d_soft`):** Decouples the 3D Geometry Engine (`Gpu3d`) from rasterization (`SoftRenderer3d`).
+- **`Gpu3dRenderer` (`gpu::gpu3d_soft`) and `HwGraphicsBackend` (`gpu::hw`):** Decouples the 3D Geometry Engine (`Gpu3d`) and per-scanline 2D engines (`Gpu2d`) from both the deterministic software rasterizer (`SoftRenderer3d`) and hardware backends (`dsemu-vulkan`).
 - **`SpuBus` (`spu`):** Decouples SPU DMA reads and sound capture writes from concrete bus ownership.
 
 ## Dual-CPU Frame Loop
