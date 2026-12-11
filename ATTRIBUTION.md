@@ -40,5 +40,8 @@ The notices its licenses ask to keep are in `licenses/`.
 
 - **GBATEK** (Martin Korth, <https://problemspac.es/gbatek/> / <https://problemkaputt.de/gbatek.htm>): public Nintendo DS hardware documentation used to verify register semantics, timing, and architecture docs.
 - **ARM Architecture Reference Manual (ARMv5TE / ARM946E-S / ARM7TDMI)**: public processor architecture reference.
+- **Cranelift** (`cranelift-codegen`, `cranelift-frontend`, `cranelift-native`, Apache-2.0 WITH
+  LLVM-exception): native code generation backend used by `dsemu-jit`.
+- **ash** (MIT / Apache-2.0): Vulkan FFI bindings used by `dsemu-vulkan`.
 - This software is based in part on the work of the Independent JPEG Group (through the
   `jpeg-encoder` crate, which writes screenshots).

@@ -26,7 +26,26 @@ Hourglass* and `dsemu-lab steady` determinism checks).
 | Mario Kart DS (USA, Australia) | 3D models, lighting, shading | 266.4 fps | 553.1 fps | 2.08x | 9.25x | -52.5% | -54.2% |
 | Super Mario 64 DS (USA) | Heavy early-gen 3D (AA enabled) | 197.1 fps | 411.4 fps | 2.09x | 6.88x | -53.0% | -54.6% |
 
-### Standalone desktop app CPU use
+### Active 3D gameplay: Vulkan GPU + FastMem JIT
+
+Unthrottled steady-state throughput on active 3D racing gameplay (*Mario Kart DS*, mid-race
+savestate with `A` held down, 2400 frames Vulkan 2x / 1200 frames software 1x, Mesa Intel Arc
+A750):
+
+| Configuration | Steady FPS | Est. 1-core CPU @ 60 fps | JIT code cache |
+|---|---|---|---|
+| Software 3D + Interpreter | 230.2 fps | ~26.1% | - |
+| Software 3D + FastMem JIT | 255.7 fps | ~23.5% | 6.4 MB |
+| Vulkan 2x + Interpreter | 365.7 fps | ~16.4% | - |
+| Vulkan 2x + FastMem JIT (`Automatic`) | 484.4 fps | ~12.4% | 6.9 MB |
+
+In the standalone desktop app (`apps/dsemu`, Mesa Intel Arc A750, zero-copy Vulkan-to-OpenGL
+buffer sharing under headless Weston `--use-gl`, PulseAudio 48 kHz, `--volume 0`), 600 real-time
+frames from the 8-kart starting-line savestate complete in 10.13 s (1 late frame during initial
+JIT warmup, 0 audio underruns, no video errors), using ~25% of one core in steady state after
+one-time ROM loading and JIT warmup.
+
+### Standalone desktop app CPU use (software 3D baseline)
 
 Running the full standalone desktop app (`apps/dsemu`, Mesa Intel Arc A750 OpenGL 4.6 under
 `xvfb-run --volume 0 --frames 600`) on *New Super Mario Bros.* for 600 real-time frames (10.07 s
@@ -63,10 +82,23 @@ wall time, 0 late frames, 0 audio underruns):
    precomputed linear Z interpolation, hoisted per-polygon texture/blend parameters, const-generic
    per-format fast modulate spans with a flat-white `(63,63,63)` modulation shortcut, and SWAR 3D
    alpha blending.
+5. **Non-CPU gameplay paths (`GPU2D`, `GPU3D`, `DMA9`, `SPU`):** cycle-exact 32-bit Main RAM to
+   GXFIFO DMA9 bursts, frustum-inside fast-skip and halved viewport divisions in `Gpu3d`, deferred
+   single `fifo_irq_state` updates per `Gpu3d::run`, O(1) span-fill window masks, unmasked and
+   non-rotated `u64` tile-row fast paths in `draw_bg_extended`, per-scanline `u128` active-sprite
+   bitmasks, hoisted `xflip` and slice bounds-check elimination in `draw_sprites`, compile-time
+   branchless ADPCM step tables, and early skipping of disabled SPU channels.
+6. **Hardware Vulkan renderer and FastMem Cranelift JIT:** uber-shader Vulkan 3D rasterizer and
+   layered 2D/3D compositor with dirty VRAM block uploads, batched submissions, and Unix DMA-BUF
+   zero-copy sharing; Cranelift ARM9/ARM7 recompiler (`opt_level = "speed"`, backtracking regalloc)
+   with 16 KB FastMem read/write lookup tables and zero-cost SMC write protection, `CallConv::Tail`
+   XOR-folded L1 block chaining, cold basic-block stepping, cycle-exact idle-loop skipping, and
+   per-frame compile budgeting.
 
 ## Reproducing benchmarks
 
 ```sh
 cargo build --release -p dsemu-dev
 unzip -p "path/to/game.zip" | perf stat -e cycles:u,instructions:u target/release/dsemu-dev bench - 600
+unzip -p "path/to/game.zip" | target/release/dsemu-dev state-bench - 2400 path/to/slot0.state vk jit hold-a
 ```
