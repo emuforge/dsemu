@@ -660,6 +660,7 @@ impl Gpu {
             if let Some(backend) = hw {
                 let tex_dirty = self.vram.make_texture_coherent();
                 backend.render_3d(&self.gpu3d, &self.vram, tex_dirty);
+                self.vram.clear_tex_dirty();
             } else {
                 self.rend3d.render_frame(&self.gpu3d, &mut self.vram);
             }

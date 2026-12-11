@@ -122,6 +122,10 @@ pub struct Vram {
     pub flat_texture: Box<[u8; 512 * 1024]>,
     /// Flat coherent VRAM mirror for 3D texture palettes (128 KB).
     pub flat_tex_pal: Box<[u8; 128 * 1024]>,
+    /// 512-byte dirty block mask for `flat_texture` (`1024` blocks = 16 x 64 bits), populated by `make_texture_coherent`.
+    pub dirty_tex_blocks: [u64; 16],
+    /// 512-byte dirty block mask for `flat_tex_pal` (`256` blocks = 4 x 64 bits), populated by `make_texture_coherent`.
+    pub dirty_tex_pal_blocks: [u64; 4],
 }
 
 impl Default for Vram {
@@ -181,6 +185,8 @@ impl Vram {
             flat_bobj_ext_pal_rgb18: vec![0u32; 4 * 1024].into_boxed_slice().try_into().unwrap(),
             flat_texture: vec![0u8; 512 * 1024].into_boxed_slice().try_into().unwrap(),
             flat_tex_pal: vec![0u8; 128 * 1024].into_boxed_slice().try_into().unwrap(),
+            dirty_tex_blocks: [u64::MAX; 16],
+            dirty_tex_pal_blocks: [u64::MAX; 4],
         };
         vram.reset();
         vram
@@ -281,6 +287,15 @@ impl Vram {
         self.flat_bobj_ext_pal_rgb18.fill(0);
         self.flat_texture.fill(0);
         self.flat_tex_pal.fill(0);
+        self.dirty_tex_blocks = [u64::MAX; 16];
+        self.dirty_tex_pal_blocks = [u64::MAX; 4];
+    }
+
+    /// Clears the texture/palette dirty masks after a hardware renderer consumes them.
+    #[inline]
+    pub fn clear_tex_dirty(&mut self) {
+        self.dirty_tex_blocks = [0; 16];
+        self.dirty_tex_pal_blocks = [0; 4];
     }
 
     #[inline(always)]
@@ -1086,11 +1101,46 @@ impl Vram {
         granularity: usize,
         ext_mask_override: Option<usize>,
     ) -> bool {
+        Self::sync_flat_tracked(
+            banks,
+            dirty_bank,
+            dirty_any,
+            flat,
+            current_maps,
+            cached_maps,
+            granularity,
+            ext_mask_override,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_flat_tracked(
+        banks: &[Box<[u8]>; 9],
+        dirty_bank: &mut [[u64; 4]; 9],
+        dirty_any: &mut u16,
+        flat: &mut [u8],
+        current_maps: &[u32],
+        cached_maps: &mut [u32],
+        granularity: usize,
+        ext_mask_override: Option<usize>,
+        mut dirty_out: Option<&mut [u64]>,
+    ) -> bool {
         let blocks_per_slot = granularity / VRAM_DIRTY_GRANULARITY;
         let mut changed = false;
         let mut banks_to_clear = 0u32;
         let any_dirty = u32::from(*dirty_any);
         let mask_override = ext_mask_override.unwrap_or(usize::MAX);
+
+        let mark_range = |out: &mut Option<&mut [u64]>, start_off: usize, bytes: usize| {
+            if let Some(bits) = out.as_deref_mut() {
+                let first = start_off >> 9;
+                let count = bytes >> 9;
+                for blk in first..(first + count) {
+                    bits[blk >> 6] |= 1u64 << (blk & 63);
+                }
+            }
+        };
 
         for (slot, (&cur_map, cached)) in
             current_maps.iter().zip(cached_maps.iter_mut()).enumerate()
@@ -1105,6 +1155,7 @@ impl Vram {
                 if remapped {
                     let slot_base = slot * granularity;
                     flat[slot_base..slot_base + granularity].fill(0);
+                    mark_range(&mut dirty_out, slot_base, granularity);
                     changed = true;
                 }
                 continue;
@@ -1123,6 +1174,7 @@ impl Vram {
 
                 if remapped {
                     changed = true;
+                    mark_range(&mut dirty_out, slot_base, granularity);
                     if bank_mask + 1 >= granularity {
                         let boff = slot_base & bank_mask;
                         flat[slot_base..slot_base + granularity]
@@ -1168,6 +1220,7 @@ impl Vram {
                     let start_off = slot_base + start_blk * VRAM_DIRTY_GRANULARITY;
                     flat[start_off..start_off + run_bytes]
                         .copy_from_slice(&bank_data[start_boff..start_boff + run_bytes]);
+                    mark_range(&mut dirty_out, start_off, run_bytes);
                     changed = true;
                 }
             } else {
@@ -1191,6 +1244,7 @@ impl Vram {
                         continue;
                     }
                     changed = true;
+                    mark_range(&mut dirty_out, off, VRAM_DIRTY_GRANULARITY);
                     let dst = &mut flat[off..off + VRAM_DIRTY_GRANULARITY];
                     let mut m = cur_map;
                     let first_bank = m.trailing_zeros() as usize;
@@ -1344,7 +1398,7 @@ impl Vram {
 
     /// Makes 3D Texture and TexPal flat mirrors coherent. Returns `true` if either changed.
     pub fn make_texture_coherent(&mut self) -> bool {
-        let t = Self::sync_flat(
+        let t = Self::sync_flat_tracked(
             &self.banks,
             &mut self.dirty_bank,
             &mut self.dirty_any,
@@ -1353,8 +1407,9 @@ impl Vram {
             &mut self.cached_texture,
             128 * 1024,
             None,
+            Some(&mut self.dirty_tex_blocks),
         );
-        let p = Self::sync_flat(
+        let p = Self::sync_flat_tracked(
             &self.banks,
             &mut self.dirty_bank,
             &mut self.dirty_any,
@@ -1363,6 +1418,7 @@ impl Vram {
             &mut self.cached_tex_pal,
             16 * 1024,
             None,
+            Some(&mut self.dirty_tex_pal_blocks),
         );
         t || p
     }

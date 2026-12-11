@@ -548,14 +548,16 @@ struct ScaleTargets {
     color3d: GpuImage,
     attr3d: GpuImage,
     depth3d: GpuImage,
-    post3d: GpuImage,
+    /// Double-buffered post-3D outputs so `render_3d` at VCOUNT 215 can render frame N+1
+    /// while frame N's pending 2D composite + present still references frame N's 3D output.
+    post3d: [GpuImage; 2],
     top_screen: GpuImage,
     bot_screen: GpuImage,
     capture_out: GpuImage,
     capture_banks: [GpuImage; 4],
     fb_pass1: vk::Framebuffer,
     fb_pass2: vk::Framebuffer,
-    fb_post3d: vk::Framebuffer,
+    fb_post3d: [vk::Framebuffer; 2],
 }
 
 impl ScaleTargets {
@@ -564,7 +566,8 @@ impl ScaleTargets {
         unsafe {
             device.destroy_framebuffer(self.fb_pass1, None);
             device.destroy_framebuffer(self.fb_pass2, None);
-            device.destroy_framebuffer(self.fb_post3d, None);
+            device.destroy_framebuffer(self.fb_post3d[0], None);
+            device.destroy_framebuffer(self.fb_post3d[1], None);
         }
     }
 }
@@ -673,7 +676,7 @@ pub(crate) struct VkContext {
     ds_3d_pass1: vk::DescriptorSet,
     ds_3d_pass2: vk::DescriptorSet,
     ds_post3d: vk::DescriptorSet,
-    ds_comp2d: vk::DescriptorSet,
+    ds_comp2d: [vk::DescriptorSet; 2],
     ds_present: vk::DescriptorSet,
 
     // Persistent host-visible buffers (zero per-frame allocations).
@@ -701,6 +704,12 @@ pub(crate) struct VkContext {
 
     // Tracks whether initial 3D clear has happened so `composite_2d` always sees valid images.
     has_rendered_3d: bool,
+    // Index (0 or 1) of the most recently rendered `targets.post3d` slot.
+    latest_post3d: usize,
+    // Pending 2D composite recorded at VCOUNT 192 and batched into `present`'s single submit.
+    pending_composite: Option<(usize, CompositePush)>,
+    // Which `post3d` slot (if any) is currently being read by an in-flight `cmd_2d` submission.
+    in_flight_post3d: Option<usize>,
     // Tracks whether a 3D frame submission is in flight on `fence_3d`.
     in_flight_3d: bool,
     // Tracks whether a 2D/present submission is in flight on `fence_2d`.
@@ -904,15 +913,15 @@ impl VkContext {
 
         let pipelines = create_pipelines(&dev.device, dev.depth_format)?;
 
-        // Descriptor pool sized generously for all 5 persistent sets.
+        // Descriptor pool sized generously for all 6 persistent sets.
         let pool_sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 8 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 16 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 24 },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 16,
+                descriptor_count: 24,
             },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 8 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 12 },
         ];
         let dp_info = vk::DescriptorPoolCreateInfo::default().max_sets(8).pool_sizes(&pool_sizes);
         // SAFETY: Valid device and pool sizes.
@@ -924,6 +933,7 @@ impl VkContext {
             pipelines.dsl_3d,
             pipelines.dsl_post3d,
             pipelines.dsl_comp2d,
+            pipelines.dsl_comp2d,
             pipelines.dsl_present,
         ];
         let ds_alloc = vk::DescriptorSetAllocateInfo::default()
@@ -932,8 +942,9 @@ impl VkContext {
         // SAFETY: Valid descriptor pool and layouts.
         let sets = unsafe { dev.device.allocate_descriptor_sets(&ds_alloc) }
             .map_err(|e| vk_err("vkAllocateDescriptorSets", e))?;
-        let [ds_3d_pass1, ds_3d_pass2, ds_post3d, ds_comp2d, ds_present] =
-            [sets[0], sets[1], sets[2], sets[3], sets[4]];
+        let [ds_3d_pass1, ds_3d_pass2, ds_post3d, ds_comp2d_0, ds_comp2d_1, ds_present] =
+            [sets[0], sets[1], sets[2], sets[3], sets[4], sets[5]];
+        let ds_comp2d = [ds_comp2d_0, ds_comp2d_1];
 
         // Allocate persistent host-visible buffers.
         let buf_uniforms_3d = dev.create_buffer(
@@ -1039,6 +1050,9 @@ impl VkContext {
             img_dummy_attr,
             targets,
             has_rendered_3d: false,
+            latest_post3d: 0,
+            pending_composite: None,
+            in_flight_post3d: None,
             in_flight_3d: false,
             in_flight_2d: false,
             bound_present_buf,
@@ -1065,6 +1079,8 @@ impl VkContext {
         old.destroy(&self.dev.device);
         drop(old);
         self.has_rendered_3d = false;
+        self.latest_post3d = 0;
+        self.pending_composite = None;
         self.initialize_image_layouts()?;
         self.write_all_descriptors();
         Ok(true)
@@ -1109,6 +1125,7 @@ impl VkContext {
                     .map_err(|e| vk_err("vkResetFences(2d)", e))?;
             }
             self.in_flight_2d = false;
+            self.in_flight_post3d = None;
         }
         Ok(())
     }
@@ -1170,16 +1187,10 @@ impl VkContext {
             vk::ImageAspectFlags::COLOR,
         );
 
+        let [p0, p1] = &mut self.targets.post3d;
         let [c0, c1, c2, c3] = &mut self.targets.capture_banks;
-        let clear_targets: [&mut GpuImage; 7] = [
-            &mut self.targets.post3d,
-            &mut self.targets.top_screen,
-            &mut self.targets.bot_screen,
-            c0,
-            c1,
-            c2,
-            c3,
-        ];
+        let clear_targets: [&mut GpuImage; 8] =
+            [p0, p1, &mut self.targets.top_screen, &mut self.targets.bot_screen, c0, c1, c2, c3];
         for img in clear_targets {
             transition_image(
                 &self.dev.device,
@@ -1286,9 +1297,14 @@ impl VkContext {
             offset: 0,
             range: vk::WHOLE_SIZE,
         }];
-        let post3d_img = [vk::DescriptorImageInfo {
+        let post3d_img_0 = [vk::DescriptorImageInfo {
             sampler: self.sampler_nearest,
-            image_view: self.targets.post3d.view,
+            image_view: self.targets.post3d[0].view,
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        }];
+        let post3d_img_1 = [vk::DescriptorImageInfo {
+            sampler: self.sampler_nearest,
+            image_view: self.targets.post3d[1].view,
             image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         }];
         let capture_imgs = [
@@ -1424,49 +1440,95 @@ impl VkContext {
                 .dst_binding(3)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&depth3d_img),
-            // ds_comp2d
+            // ds_comp2d[0] (reads post3d[0])
             vk::WriteDescriptorSet::default()
-                .dst_set(self.ds_comp2d)
+                .dst_set(self.ds_comp2d[0])
                 .dst_binding(0)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&eng_a_no3d_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.ds_comp2d)
+                .dst_set(self.ds_comp2d[0])
                 .dst_binding(1)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&eng_a_info_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.ds_comp2d)
+                .dst_set(self.ds_comp2d[0])
                 .dst_binding(2)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&eng_b_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.ds_comp2d)
+                .dst_set(self.ds_comp2d[0])
                 .dst_binding(3)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&scanlines_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.ds_comp2d)
+                .dst_set(self.ds_comp2d[0])
                 .dst_binding(4)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&post3d_img),
+                .image_info(&post3d_img_0),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.ds_comp2d)
+                .dst_set(self.ds_comp2d[0])
                 .dst_binding(5)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&capture_imgs),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.ds_comp2d)
+                .dst_set(self.ds_comp2d[0])
                 .dst_binding(6)
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .image_info(&top_storage),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.ds_comp2d)
+                .dst_set(self.ds_comp2d[0])
                 .dst_binding(7)
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .image_info(&bot_storage),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.ds_comp2d)
+                .dst_set(self.ds_comp2d[0])
+                .dst_binding(8)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&cap_out_storage),
+            // ds_comp2d[1] (reads post3d[1])
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.ds_comp2d[1])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&eng_a_no3d_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.ds_comp2d[1])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&eng_a_info_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.ds_comp2d[1])
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&eng_b_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.ds_comp2d[1])
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&scanlines_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.ds_comp2d[1])
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&post3d_img_1),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.ds_comp2d[1])
+                .dst_binding(5)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&capture_imgs),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.ds_comp2d[1])
+                .dst_binding(6)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&top_storage),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.ds_comp2d[1])
+                .dst_binding(7)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&bot_storage),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.ds_comp2d[1])
                 .dst_binding(8)
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .image_info(&cap_out_storage),
@@ -1513,7 +1575,7 @@ impl VkContext {
     }
 
     /// Renders Pass 1 (Clear + Opaque), Pass 2 (Shadow + Translucent), and Pass 3 (Edge + Fog)
-    /// into `targets.post3d` asynchronously on `cmd_3d`.
+    /// into the next `targets.post3d` slot asynchronously on `cmd_3d`.
     pub(crate) fn render_3d(
         &mut self,
         packed: &PackedFrame3d,
@@ -1521,13 +1583,31 @@ impl VkContext {
         upload_vram: bool,
     ) -> Result<(), Error> {
         self.wait_3d()?;
-        // Ensure prior 2D pass finished reading `post3d` before overwriting it.
-        self.wait_2d()?;
+
+        let target_post = if self.has_rendered_3d { self.latest_post3d ^ 1 } else { 0 };
+        // Only synchronize with 2D/present if it still needs `target_post`.
+        if self.pending_composite.is_some_and(|(p, _)| p == target_post) {
+            self.flush_pending_composite()?;
+            self.wait_2d()?;
+        } else if self.in_flight_post3d == Some(target_post) {
+            self.wait_2d()?;
+        }
 
         self.buf_uniforms_3d.write_bytes(0, slice_as_bytes(std::slice::from_ref(&packed.uniforms)));
-        if upload_vram || !self.has_rendered_3d {
+        if !self.has_rendered_3d {
             self.buf_tex_vram.write_bytes(0, &vram.flat_texture[..]);
             self.buf_tex_pal.write_bytes(0, &vram.flat_tex_pal[..]);
+        } else if upload_vram {
+            upload_dirty_vram(
+                &mut self.buf_tex_vram,
+                &vram.flat_texture[..],
+                &vram.dirty_tex_blocks,
+            );
+            upload_dirty_vram(
+                &mut self.buf_tex_pal,
+                &vram.flat_tex_pal[..],
+                &vram.dirty_tex_pal_blocks,
+            );
         }
         if !packed.polygons.is_empty() {
             self.buf_polygons.write_bytes(0, slice_as_bytes(&packed.polygons));
@@ -1720,14 +1800,14 @@ impl VkContext {
         transition_image(
             &self.dev.device,
             cmd,
-            &mut self.targets.post3d,
+            &mut self.targets.post3d[target_post],
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             vk::ImageAspectFlags::COLOR,
         );
 
         let rp3_begin = vk::RenderPassBeginInfo::default()
             .render_pass(self.pipelines.rp_post3d)
-            .framebuffer(self.targets.fb_post3d)
+            .framebuffer(self.targets.fb_post3d[target_post])
             .render_area(scissor);
         // SAFETY: `color3d`, `attr3d`, `depth3d` are SHADER_READ_ONLY; `post3d` is COLOR_ATTACHMENT.
         unsafe {
@@ -1751,7 +1831,7 @@ impl VkContext {
         transition_image(
             &self.dev.device,
             cmd,
-            &mut self.targets.post3d,
+            &mut self.targets.post3d[target_post],
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             vk::ImageAspectFlags::COLOR,
         );
@@ -1771,20 +1851,25 @@ impl VkContext {
         }
         self.in_flight_3d = true;
         self.has_rendered_3d = true;
+        self.latest_post3d = target_post;
         Ok(())
     }
 
-    /// Hardware downscales `targets.post3d` to 256x192 and reads back packed DS 6-bit RGB + 5-bit A
-    /// pixels for `DISPCAPCNT` CPU VRAM feedback. Only called on frames where capture is enabled.
+    /// Hardware downscales the latest `targets.post3d` to 256x192 and reads back packed DS 6-bit RGB
+    /// + 5-bit A pixels for `DISPCAPCNT` CPU VRAM feedback. Only called when capture is enabled.
     pub(crate) fn readback_3d_1x(&mut self, out: &mut [u32; SCREEN_PIXELS]) -> Result<(), Error> {
         if !self.has_rendered_3d {
             out.fill(0);
             return Ok(());
         }
+        let post_idx = self.latest_post3d;
         self.wait_3d()?;
+        if self.in_flight_post3d == Some(post_idx) {
+            self.wait_2d()?;
+        }
         let cmd = self.cmd_3d;
 
-        // SAFETY: `cmd_3d` is idle and `post3d` holds the latest rendered 3D frame.
+        // SAFETY: `cmd_3d` is idle and `post3d[post_idx]` holds the latest rendered 3D frame.
         unsafe {
             self.dev
                 .device
@@ -1803,7 +1888,7 @@ impl VkContext {
         transition_image(
             &self.dev.device,
             cmd,
-            &mut self.targets.post3d,
+            &mut self.targets.post3d[post_idx],
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             vk::ImageAspectFlags::COLOR,
         );
@@ -1841,7 +1926,7 @@ impl VkContext {
         unsafe {
             self.dev.device.cmd_blit_image(
                 cmd,
-                self.targets.post3d.image,
+                self.targets.post3d[post_idx].image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 self.img_readback_1x.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -1853,7 +1938,7 @@ impl VkContext {
         transition_image(
             &self.dev.device,
             cmd,
-            &mut self.targets.post3d,
+            &mut self.targets.post3d[post_idx],
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             vk::ImageAspectFlags::COLOR,
         );
@@ -1917,8 +2002,8 @@ impl VkContext {
         Ok(())
     }
 
-    /// Uploads split 2D frame buffers and runs `composite2d.comp` -> `top_screen`, `bot_screen`,
-    /// and (when `capture_dst_bank < 4`) copies the hi-res capture into `capture_banks[dst_bank]`.
+    /// Uploads split 2D frame buffers and queues `composite2d.comp` to be batched into
+    /// the same `vkQueueSubmit` as `present` (cutting per-frame kernel submits from 3 to 2).
     pub(crate) fn composite_2d(
         &mut self,
         frame_2d: &HwFrame2d,
@@ -1926,6 +2011,10 @@ impl VkContext {
         capture_dst_bank: u32,
         capture_flags: u32,
     ) -> Result<(), Error> {
+        // If a prior unpresented frame needed a hi-res capture, flush it before overwriting 2D buffers.
+        if self.pending_composite.is_some_and(|(_, p)| p.capture_dst_bank < 4) {
+            self.flush_pending_composite()?;
+        }
         self.wait_2d()?;
 
         self.buf_eng_a_no3d.write_bytes(0, slice_as_bytes(&frame_2d.engine_a_no3d[..]));
@@ -1933,23 +2022,24 @@ impl VkContext {
         self.buf_eng_b.write_bytes(0, slice_as_bytes(&frame_2d.engine_b[..]));
         self.buf_scanlines.write_bytes(0, slice_as_bytes(&frame_2d.scanlines[..]));
 
-        let cmd = self.cmd_2d;
-        // SAFETY: `cmd_2d` is idle.
-        unsafe {
-            self.dev
-                .device
-                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| vk_err("vkResetCommandBuffer(2d)", e))?;
-            self.dev
-                .device
-                .begin_command_buffer(
-                    cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(|e| vk_err("vkBeginCommandBuffer(2d)", e))?;
-        }
+        let push = CompositePush {
+            scale: self.targets.scale,
+            valid_capture_mask,
+            capture_dst_bank,
+            capture_flags,
+        };
+        self.pending_composite = Some((self.latest_post3d, push));
+        Ok(())
+    }
 
+    /// Records `composite2d.comp`, transitions `top_screen`/`bot_screen` to `SHADER_READ_ONLY_OPTIMAL`,
+    /// and copies `capture_out` into `capture_banks[dst_bank]` if requested.
+    fn record_composite_2d(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        post_idx: usize,
+        push: CompositePush,
+    ) {
         transition_image(
             &self.dev.device,
             cmd,
@@ -1964,7 +2054,7 @@ impl VkContext {
             vk::ImageLayout::GENERAL,
             vk::ImageAspectFlags::COLOR,
         );
-        if capture_dst_bank < 4 {
+        if push.capture_dst_bank < 4 {
             transition_image(
                 &self.dev.device,
                 cmd,
@@ -1974,12 +2064,6 @@ impl VkContext {
             );
         }
 
-        let push = CompositePush {
-            scale: self.targets.scale,
-            valid_capture_mask,
-            capture_dst_bank,
-            capture_flags,
-        };
         let gx = self.targets.width.div_ceil(16);
         let gy = self.targets.height.div_ceil(16);
         // SAFETY: Descriptors and storage image layouts match `composite2d.comp`.
@@ -1991,7 +2075,7 @@ impl VkContext {
                 vk::PipelineBindPoint::COMPUTE,
                 self.pipelines.pl_comp2d,
                 0,
-                &[self.ds_comp2d],
+                &[self.ds_comp2d[post_idx]],
                 &[],
             );
             d.cmd_push_constants(
@@ -2020,8 +2104,8 @@ impl VkContext {
         );
 
         // Copy hi-res capture output into the target VRAM bank texture for future frames.
-        if capture_dst_bank < 4 {
-            let bank = capture_dst_bank as usize;
+        if push.capture_dst_bank < 4 {
+            let bank = push.capture_dst_bank as usize;
             transition_image(
                 &self.dev.device,
                 cmd,
@@ -2076,7 +2160,31 @@ impl VkContext {
                 vk::ImageAspectFlags::COLOR,
             );
         }
+    }
 
+    /// Submits a standalone `composite2d.comp` pass when needed outside `present` (e.g. skipped frame with capture).
+    fn flush_pending_composite(&mut self) -> Result<(), Error> {
+        let Some((post_idx, push)) = self.pending_composite.take() else {
+            return Ok(());
+        };
+        self.wait_2d()?;
+        let cmd = self.cmd_2d;
+        // SAFETY: `cmd_2d` is idle.
+        unsafe {
+            self.dev
+                .device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| vk_err("vkResetCommandBuffer(2d)", e))?;
+            self.dev
+                .device
+                .begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| vk_err("vkBeginCommandBuffer(2d)", e))?;
+        }
+        self.record_composite_2d(cmd, post_idx, push);
         // SAFETY: Submit asynchronously on `fence_2d`.
         unsafe {
             self.dev
@@ -2091,6 +2199,7 @@ impl VkContext {
                 .map_err(|e| vk_err("vkQueueSubmit(2d)", e))?;
         }
         self.in_flight_2d = true;
+        self.in_flight_post3d = Some(post_idx);
         Ok(())
     }
 
@@ -2158,7 +2267,8 @@ impl VkContext {
         self.buf_present_uniforms.write_bytes(0, slice_as_bytes(std::slice::from_ref(&uniforms)));
 
         let cmd = self.cmd_2d;
-        // SAFETY: `cmd_2d` is idle; `top_screen` and `bot_screen` are SHADER_READ_ONLY_OPTIMAL.
+        let pending = self.pending_composite.take();
+        // SAFETY: `cmd_2d` is idle.
         unsafe {
             let d = &self.dev.device;
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
@@ -2169,7 +2279,15 @@ impl VkContext {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| vk_err("vkBeginCommandBuffer(present)", e))?;
+        }
 
+        if let Some((post_idx, push)) = pending {
+            self.record_composite_2d(cmd, post_idx, push);
+        }
+
+        // SAFETY: `top_screen` and `bot_screen` are in SHADER_READ_ONLY_OPTIMAL.
+        unsafe {
+            let d = &self.dev.device;
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines.pipe_present);
             d.cmd_bind_descriptor_sets(
                 cmd,
@@ -2200,14 +2318,15 @@ impl VkContext {
                 .map_err(|e| vk_err("vkQueueSubmit(present)", e))?;
         }
         self.in_flight_2d = true;
+        self.in_flight_post3d = pending.map(|(p, _)| p);
         self.wait_2d()?;
 
         self.buf_present_staging.read_bytes(0, out);
         Ok((uniforms.out_w, uniforms.out_h))
     }
 
-    /// Runs `present.comp` directly into an externally exported `SharedBuffer` with semaphore
-    /// synchronization and `VK_QUEUE_FAMILY_EXTERNAL` ownership transfers (zero-copy presentation).
+    /// Runs `composite2d.comp` (if pending) + `present.comp` in a single `vkQueueSubmit` directly
+    /// into an externally exported `SharedBuffer` with semaphore synchronization (zero-copy).
     #[cfg(unix)]
     pub(crate) fn present_to_shared_buffer(
         &mut self,
@@ -2224,6 +2343,7 @@ impl VkContext {
         self.buf_present_uniforms.write_bytes(0, slice_as_bytes(std::slice::from_ref(&uniforms)));
 
         let cmd = self.cmd_2d;
+        let pending = self.pending_composite.take();
         // SAFETY: `cmd_2d` is idle; `target_buffer` is kept alive by `Sharing` until signaled released.
         unsafe {
             let d = &self.dev.device;
@@ -2235,7 +2355,15 @@ impl VkContext {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| vk_err("vkBeginCommandBuffer(shared)", e))?;
+        }
 
+        if let Some((post_idx, push)) = pending {
+            self.record_composite_2d(cmd, post_idx, push);
+        }
+
+        // SAFETY: `top_screen` and `bot_screen` are in SHADER_READ_ONLY_OPTIMAL.
+        unsafe {
+            let d = &self.dev.device;
             if wait_released.is_some() {
                 // Acquire buffer ownership back from VK_QUEUE_FAMILY_EXTERNAL.
                 let acquire = vk::BufferMemoryBarrier::default()
@@ -2302,7 +2430,56 @@ impl VkContext {
                 .map_err(|e| vk_err("vkQueueSubmit(shared)", e))?;
         }
         self.in_flight_2d = true;
+        self.in_flight_post3d = pending.map(|(p, _)| p);
         Ok((uniforms.out_w, uniforms.out_h))
+    }
+}
+
+/// Uploads only dirty 512-byte VRAM blocks, coalescing consecutive runs into single `memcpy` calls.
+fn upload_dirty_vram(buf: &mut GpuBuffer, data: &[u8], dirty: &[u64]) {
+    const BLOCK: usize = 512;
+    let mut run_start: Option<usize> = None;
+    for (wi, &word) in dirty.iter().enumerate() {
+        let base = wi * 64;
+        if word == u64::MAX {
+            run_start.get_or_insert(base);
+            continue;
+        }
+        if word == 0 {
+            if let Some(s) = run_start.take() {
+                buf.write_bytes(s * BLOCK, &data[s * BLOCK..base * BLOCK]);
+            }
+            continue;
+        }
+        let mut bit = 0usize;
+        while bit < 64 {
+            let rem = word >> bit;
+            if rem == 0 {
+                if let Some(s) = run_start.take() {
+                    buf.write_bytes(s * BLOCK, &data[s * BLOCK..(base + bit) * BLOCK]);
+                }
+                break;
+            }
+            let gap = rem.trailing_zeros() as usize;
+            if gap > 0 {
+                if let Some(s) = run_start.take() {
+                    buf.write_bytes(s * BLOCK, &data[s * BLOCK..(base + bit) * BLOCK]);
+                }
+                bit += gap;
+            }
+            let ones = (!(word >> bit)).trailing_zeros() as usize;
+            let run_len = ones.min(64 - bit);
+            run_start.get_or_insert(base + bit);
+            bit += run_len;
+            if bit < 64 {
+                let s = run_start.take().unwrap();
+                buf.write_bytes(s * BLOCK, &data[s * BLOCK..(base + bit) * BLOCK]);
+            }
+        }
+    }
+    if let Some(s) = run_start {
+        let end = dirty.len() * 64;
+        buf.write_bytes(s * BLOCK, &data[s * BLOCK..end * BLOCK]);
     }
 }
 
@@ -2559,17 +2736,28 @@ fn create_scale_targets(
         vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
         true,
     )?;
-    let post3d = dev.create_image(
-        width,
-        height,
-        vk::Format::R8G8B8A8_UNORM,
-        vk::ImageUsageFlags::COLOR_ATTACHMENT
-            | vk::ImageUsageFlags::SAMPLED
-            | vk::ImageUsageFlags::TRANSFER_SRC
-            | vk::ImageUsageFlags::TRANSFER_DST,
-        vk::ImageAspectFlags::COLOR,
-        false,
-    )?;
+    let post3d_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+        | vk::ImageUsageFlags::SAMPLED
+        | vk::ImageUsageFlags::TRANSFER_SRC
+        | vk::ImageUsageFlags::TRANSFER_DST;
+    let post3d = [
+        dev.create_image(
+            width,
+            height,
+            vk::Format::R8G8B8A8_UNORM,
+            post3d_usage,
+            vk::ImageAspectFlags::COLOR,
+            false,
+        )?,
+        dev.create_image(
+            width,
+            height,
+            vk::Format::R8G8B8A8_UNORM,
+            post3d_usage,
+            vk::ImageAspectFlags::COLOR,
+            false,
+        )?,
+    ];
     let screen_usage = vk::ImageUsageFlags::STORAGE
         | vk::ImageUsageFlags::SAMPLED
         | vk::ImageUsageFlags::TRANSFER_DST;
@@ -2632,16 +2820,28 @@ fn create_scale_targets(
     let fb_pass2 = unsafe { dev.device.create_framebuffer(&fb2_info, None) }
         .map_err(|e| vk_err("vkCreateFramebuffer(pass2)", e))?;
 
-    let att3 = [post3d.view];
-    let fb3_info = vk::FramebufferCreateInfo::default()
+    let att3_0 = [post3d[0].view];
+    let fb3_0_info = vk::FramebufferCreateInfo::default()
         .render_pass(pipelines.rp_post3d)
-        .attachments(&att3)
+        .attachments(&att3_0)
         .width(width)
         .height(height)
         .layers(1);
     // SAFETY: Attachments match `rp_post3d`.
-    let fb_post3d = unsafe { dev.device.create_framebuffer(&fb3_info, None) }
-        .map_err(|e| vk_err("vkCreateFramebuffer(post3d)", e))?;
+    let fb_post3d_0 = unsafe { dev.device.create_framebuffer(&fb3_0_info, None) }
+        .map_err(|e| vk_err("vkCreateFramebuffer(post3d[0])", e))?;
+
+    let att3_1 = [post3d[1].view];
+    let fb3_1_info = vk::FramebufferCreateInfo::default()
+        .render_pass(pipelines.rp_post3d)
+        .attachments(&att3_1)
+        .width(width)
+        .height(height)
+        .layers(1);
+    // SAFETY: Attachments match `rp_post3d`.
+    let fb_post3d_1 = unsafe { dev.device.create_framebuffer(&fb3_1_info, None) }
+        .map_err(|e| vk_err("vkCreateFramebuffer(post3d[1])", e))?;
+    let fb_post3d = [fb_post3d_0, fb_post3d_1];
 
     Ok(ScaleTargets {
         scale,
