@@ -679,6 +679,7 @@ fn state_gpu2d(g: &mut Gpu2d, io: &mut StateIo) {
         cached_oam_gen,
         active_sprites: _,
         active_sprite_count,
+        line_sprite_mask,
         output_line: _,
     } = g;
     if io.loading() {
@@ -687,6 +688,7 @@ fn state_gpu2d(g: &mut Gpu2d, io: &mut StateIo) {
         *obj_prio_mask = 0x0F;
         *cached_oam_gen = 0;
         *active_sprite_count = 0;
+        line_sprite_mask.fill(0);
     }
     state_usize(num, io);
     enabled.state(io);

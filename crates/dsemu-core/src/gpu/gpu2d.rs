@@ -182,6 +182,7 @@ pub struct Gpu2d {
     pub(crate) cached_oam_gen: u32,
     pub(crate) active_sprites: [ActiveSprite; 128],
     pub(crate) active_sprite_count: usize,
+    pub(crate) line_sprite_mask: [u128; 192],
     /// Composited 18-bit 2D output scanline (256 pixels).
     pub output_line: [u32; 256],
 }
@@ -241,6 +242,7 @@ impl Gpu2d {
             cached_oam_gen: 0,
             active_sprites: [ActiveSprite::default(); 128],
             active_sprite_count: 0,
+            line_sprite_mask: [0; 192],
             output_line: [0; 256],
         };
         g.reset();
@@ -297,6 +299,7 @@ impl Gpu2d {
         self.num_sprites = 0;
         self.cached_oam_gen = 0;
         self.active_sprite_count = 0;
+        self.line_sprite_mask.fill(0);
         self.output_line = [0; 256];
     }
 
@@ -718,42 +721,64 @@ impl Gpu2d {
         }
     }
 
+    #[inline]
+    fn apply_window_span(mask: &mut [u8; 256], active: &mut u8, x1: usize, x2: usize, cnt: u8) {
+        let y_on = (*active & 1) != 0;
+        if x1 == x2 {
+            if y_on && (*active & 2) != 0 {
+                mask[..x2].fill(cnt);
+            }
+            *active &= !2;
+        } else if x1 < x2 {
+            if y_on {
+                if (*active & 2) != 0 {
+                    mask[..x1].fill(cnt);
+                }
+                mask[x1..x2].fill(cnt);
+            }
+            *active &= !2;
+        } else {
+            if y_on {
+                if (*active & 2) != 0 {
+                    mask[..x2].fill(cnt);
+                }
+                mask[x1..256].fill(cnt);
+            }
+            *active |= 2;
+        }
+    }
+
     fn calculate_window_mask(&mut self) {
         self.window_mask.fill(self.win_cnt[2]);
         if (self.disp_cnt & (1 << 15)) != 0 {
-            for i in 0..256 {
-                if self.obj_window[i] != 0 {
-                    self.window_mask[i] = self.win_cnt[3];
+            let cnt = self.win_cnt[3];
+            for (m, &w) in self.window_mask.iter_mut().zip(self.obj_window.iter()) {
+                if w != 0 {
+                    *m = cnt;
                 }
             }
         }
         if (self.disp_cnt & (1 << 14)) != 0 {
             let x1 = usize::from(self.win1_coords[0]);
             let x2 = usize::from(self.win1_coords[1]);
-            for i in 0..256 {
-                if i == x2 {
-                    self.win1_active &= !0x2;
-                } else if i == x1 {
-                    self.win1_active |= 0x2;
-                }
-                if self.win1_active == 0x3 {
-                    self.window_mask[i] = self.win_cnt[1];
-                }
-            }
+            Self::apply_window_span(
+                &mut self.window_mask,
+                &mut self.win1_active,
+                x1,
+                x2,
+                self.win_cnt[1],
+            );
         }
         if (self.disp_cnt & (1 << 13)) != 0 {
             let x1 = usize::from(self.win0_coords[0]);
             let x2 = usize::from(self.win0_coords[1]);
-            for i in 0..256 {
-                if i == x2 {
-                    self.win0_active &= !0x2;
-                } else if i == x1 {
-                    self.win0_active |= 0x2;
-                }
-                if self.win0_active == 0x3 {
-                    self.window_mask[i] = self.win_cnt[0];
-                }
-            }
+            Self::apply_window_span(
+                &mut self.window_mask,
+                &mut self.win0_active,
+                x1,
+                x2,
+                self.win_cnt[0],
+            );
         }
     }
 
@@ -1055,7 +1080,25 @@ impl Gpu2d {
 
         let blend_cnt = u32::from(self.blend_cnt);
         let effect = (blend_cnt >> 6) & 0x3;
+        let has_target2 = (blend_cnt & 0x3F00) != 0;
         let target2_is_bg0 = (blend_cnt & 0x0100) != 0;
+
+        if !has_target2 && (effect == 0 || effect == 1 || (blend_cnt & 0x003F) == 0) {
+            // Fast path: no blending or brightness effect enabled on any layer.
+            let top = &self.bg_obj_line[..256];
+            let bot = &self.bg_obj_line[256..512];
+            for i in 0..256 {
+                let t = top[i];
+                if t == SENTINEL_3D {
+                    no3d_out[i] = saved_top[i] & 0x003F_3F3F;
+                    info_out[i] = (bot[i] & 0x003F_3F3F) | (INFO_MODE_3D_OVER_2D << 24);
+                } else {
+                    no3d_out[i] = t & 0x003F_3F3F;
+                    info_out[i] = INFO_MODE_NONE;
+                }
+            }
+            return;
+        }
 
         for i in 0..256 {
             let t = self.bg_obj_line[i];
@@ -1788,7 +1831,7 @@ impl Gpu2d {
 
     fn draw_bg_extended(&mut self, bgnum: usize, mosaic: bool, vram: &Vram) {
         let bgcnt = self.bg_cnt[bgnum];
-        let (bgvram, bgmask) = self.bg_vram(vram);
+        let (bgvram, _bgmask) = self.bg_vram(vram);
         let extpal = (self.disp_cnt & (1 << 30)) != 0;
         let rot_a = i32::from(self.bg_rot_a[bgnum - 2]);
         let rot_c = i32::from(self.bg_rot_c[bgnum - 2]);
@@ -1809,59 +1852,139 @@ impl Gpu2d {
             let (ofx, ofy) = if (bgcnt & (1 << 13)) != 0 { (0u32, 0u32) } else { (!xmask, !ymask) };
             let tilemap_addr = usize::from(bgcnt & 0x1F00) << 6;
 
+            let fast_unmasked = !mosaic && self.window_mask_is_all_ff;
+            let bgmask = bgvram.len() - 1;
             if (bgcnt & (1 << 2)) != 0 {
                 // Direct-color bitmap.
-                for i in 0..256 {
-                    if (self.window_mask[i] & win_bit) != 0 {
-                        let (fx, fy) = if mosaic {
-                            let im = i32::from(mos_tbl[i]);
-                            (rot_x.wrapping_sub(im * rot_a), rot_y.wrapping_sub(im * rot_c))
-                        } else {
-                            (rot_x, rot_y)
-                        };
-                        if (fx as u32 & ofx) == 0 && (fy as u32 & ofy) == 0 {
-                            let off = (tilemap_addr
-                                + (((((fy as u32 & ymask) >> 8) << yshift)
-                                    + ((fx as u32 & xmask) >> 8))
-                                    << 1) as usize)
-                                & bgmask;
-                            let color = read_u16_slice(bgvram, off);
-                            if (color & 0x8000) != 0 {
-                                self.draw_pixel(i, color & 0x7FFF, flag);
+                if fast_unmasked {
+                    let (top, bot) = self.bg_obj_line.split_at_mut(256);
+                    if rot_c == 0 {
+                        if (rot_y as u32 & ofy) != 0 {
+                            return;
+                        }
+                        let row_base = tilemap_addr
+                            + ((((rot_y as u32 & ymask) >> 8) << yshift) << 1) as usize;
+                        for i in 0..256 {
+                            if (rot_x as u32 & ofx) == 0 {
+                                let off = (row_base
+                                    + (((rot_x as u32 & xmask) >> 8) << 1) as usize)
+                                    & bgmask;
+                                let color = read_u16_slice(bgvram, off);
+                                if (color & 0x8000) != 0 {
+                                    bot[i] = top[i];
+                                    top[i] = rgb15_to_18(color & 0x7FFF) | flag;
+                                }
                             }
+                            rot_x = rot_x.wrapping_add(rot_a);
+                        }
+                    } else {
+                        for i in 0..256 {
+                            if (rot_x as u32 & ofx) == 0 && (rot_y as u32 & ofy) == 0 {
+                                let off = (tilemap_addr
+                                    + (((((rot_y as u32 & ymask) >> 8) << yshift)
+                                        + ((rot_x as u32 & xmask) >> 8))
+                                        << 1) as usize)
+                                    & bgmask;
+                                let color = read_u16_slice(bgvram, off);
+                                if (color & 0x8000) != 0 {
+                                    bot[i] = top[i];
+                                    top[i] = rgb15_to_18(color & 0x7FFF) | flag;
+                                }
+                            }
+                            rot_x = rot_x.wrapping_add(rot_a);
+                            rot_y = rot_y.wrapping_add(rot_c);
                         }
                     }
-                    rot_x = rot_x.wrapping_add(rot_a);
-                    rot_y = rot_y.wrapping_add(rot_c);
+                } else {
+                    for i in 0..256 {
+                        if (self.window_mask[i] & win_bit) != 0 {
+                            let (fx, fy) = if mosaic {
+                                let im = i32::from(mos_tbl[i]);
+                                (rot_x.wrapping_sub(im * rot_a), rot_y.wrapping_sub(im * rot_c))
+                            } else {
+                                (rot_x, rot_y)
+                            };
+                            if (fx as u32 & ofx) == 0 && (fy as u32 & ofy) == 0 {
+                                let off = (tilemap_addr
+                                    + (((((fy as u32 & ymask) >> 8) << yshift)
+                                        + ((fx as u32 & xmask) >> 8))
+                                        << 1) as usize)
+                                    & bgmask;
+                                let color = read_u16_slice(bgvram, off);
+                                if (color & 0x8000) != 0 {
+                                    self.draw_pixel(i, color & 0x7FFF, flag);
+                                }
+                            }
+                        }
+                        rot_x = rot_x.wrapping_add(rot_a);
+                        rot_y = rot_y.wrapping_add(rot_c);
+                    }
                 }
             } else {
                 // 256-color bitmap.
-                for i in 0..256 {
-                    if (self.window_mask[i] & win_bit) != 0 {
-                        let (fx, fy) = if mosaic {
-                            let im = i32::from(mos_tbl[i]);
-                            (rot_x.wrapping_sub(im * rot_a), rot_y.wrapping_sub(im * rot_c))
-                        } else {
-                            (rot_x, rot_y)
-                        };
-                        if (fx as u32 & ofx) == 0 && (fy as u32 & ofy) == 0 {
-                            let off = (tilemap_addr
-                                + ((((fy as u32 & ymask) >> 8) << yshift)
-                                    + ((fx as u32 & xmask) >> 8))
-                                    as usize)
-                                & bgmask;
-                            let color = bgvram[off];
-                            if color != 0 {
-                                self.draw_pixel_rgb18(
-                                    i,
-                                    vram.palette_rgb18[pal_base + usize::from(color)],
-                                    flag,
-                                );
+                let pal = &vram.palette_rgb18[pal_base..pal_base + 256];
+                if fast_unmasked {
+                    let (top, bot) = self.bg_obj_line.split_at_mut(256);
+                    if rot_c == 0 {
+                        if (rot_y as u32 & ofy) != 0 {
+                            return;
+                        }
+                        let row_base =
+                            tilemap_addr + (((rot_y as u32 & ymask) >> 8) << yshift) as usize;
+                        for i in 0..256 {
+                            if (rot_x as u32 & ofx) == 0 {
+                                let off =
+                                    (row_base + ((rot_x as u32 & xmask) >> 8) as usize) & bgmask;
+                                let color = bgvram[off];
+                                if color != 0 {
+                                    bot[i] = top[i];
+                                    top[i] = pal[usize::from(color)] | flag;
+                                }
                             }
+                            rot_x = rot_x.wrapping_add(rot_a);
+                        }
+                    } else {
+                        for i in 0..256 {
+                            if (rot_x as u32 & ofx) == 0 && (rot_y as u32 & ofy) == 0 {
+                                let off = (tilemap_addr
+                                    + ((((rot_y as u32 & ymask) >> 8) << yshift)
+                                        + ((rot_x as u32 & xmask) >> 8))
+                                        as usize)
+                                    & bgmask;
+                                let color = bgvram[off];
+                                if color != 0 {
+                                    bot[i] = top[i];
+                                    top[i] = pal[usize::from(color)] | flag;
+                                }
+                            }
+                            rot_x = rot_x.wrapping_add(rot_a);
+                            rot_y = rot_y.wrapping_add(rot_c);
                         }
                     }
-                    rot_x = rot_x.wrapping_add(rot_a);
-                    rot_y = rot_y.wrapping_add(rot_c);
+                } else {
+                    for i in 0..256 {
+                        if (self.window_mask[i] & win_bit) != 0 {
+                            let (fx, fy) = if mosaic {
+                                let im = i32::from(mos_tbl[i]);
+                                (rot_x.wrapping_sub(im * rot_a), rot_y.wrapping_sub(im * rot_c))
+                            } else {
+                                (rot_x, rot_y)
+                            };
+                            if (fx as u32 & ofx) == 0 && (fy as u32 & ofy) == 0 {
+                                let off = (tilemap_addr
+                                    + ((((fy as u32 & ymask) >> 8) << yshift)
+                                        + ((fx as u32 & xmask) >> 8))
+                                        as usize)
+                                    & bgmask;
+                                let color = bgvram[off];
+                                if color != 0 {
+                                    self.draw_pixel_rgb18(i, pal[usize::from(color)], flag);
+                                }
+                            }
+                        }
+                        rot_x = rot_x.wrapping_add(rot_a);
+                        rot_y = rot_y.wrapping_add(rot_c);
+                    }
                 }
             }
         } else {
@@ -1884,44 +2007,145 @@ impl Gpu2d {
                 )
             };
 
-            for i in 0..256 {
-                if (self.window_mask[i] & win_bit) != 0 {
-                    let (fx, fy) = if mosaic {
-                        let im = i32::from(mos_tbl[i]);
-                        (rot_x.wrapping_sub(im * rot_a), rot_y.wrapping_sub(im * rot_c))
-                    } else {
-                        (rot_x, rot_y)
-                    };
-                    if ((fx as u32 | fy as u32) & overflow_mask) == 0 {
-                        let tx_tile = ((fx as u32 & coord_mask) >> 11) as usize;
-                        let ty_tile = ((fy as u32 & coord_mask) >> 11) as usize;
-                        let tm = (tilemap_addr + (((ty_tile << yshift) + tx_tile) << 1)) & bgmask;
-                        let curtile = read_u16_slice(bgvram, tm);
-                        let curpal = if extpal {
-                            self.bg_ext_pal_rgb18(vram, bgnum, usize::from(curtile >> 12))
-                        } else {
-                            &vram.palette_rgb18[pal_base..pal_base + 256]
-                        };
-                        let mut tx = ((fx >> 8) & 7) as usize;
-                        let mut ty = ((fy >> 8) & 7) as usize;
-                        if (curtile & (1 << 10)) != 0 {
-                            tx = 7 - tx;
+            let bgmask = bgvram.len() - 1;
+            let ext_pal_all = if self.num == 0 {
+                &vram.flat_abg_ext_pal_rgb18[..]
+            } else {
+                &vram.flat_bbg_ext_pal_rgb18[..]
+            };
+            let ext_slot_off = bgnum * (256 * 16);
+            let std_pal = &vram.palette_rgb18[pal_base..pal_base + 256];
+
+            if !mosaic && self.window_mask_is_all_ff {
+                let (top, bot) = self.bg_obj_line.split_at_mut(256);
+                if rot_c == 0 {
+                    // Non-rotated extended tilemap: Y is constant across the entire scanline, so
+                    // cache each tile's 8-byte row in a single u64 (pre-flipped on X).
+                    if (rot_y as u32 & overflow_mask) != 0 {
+                        return;
+                    }
+                    let ty_tile = ((rot_y as u32 & coord_mask) >> 11) as usize;
+                    let raw_ty = ((rot_y >> 8) & 7) as usize;
+                    let tm_row_base = tilemap_addr + ((ty_tile << yshift) << 1);
+                    let row_mask = bgmask & !7;
+                    let mut last_tm = usize::MAX;
+                    let mut cur_row = 0u64;
+                    let mut curpal: &[u32] = std_pal;
+
+                    for i in 0..256 {
+                        if (rot_x as u32 & overflow_mask) == 0 {
+                            let tx_tile = ((rot_x as u32 & coord_mask) >> 11) as usize;
+                            let tm = (tm_row_base + (tx_tile << 1)) & bgmask;
+                            if tm != last_tm {
+                                last_tm = tm;
+                                let curtile = read_u16_slice(bgvram, tm);
+                                let ty =
+                                    if (curtile & (1 << 11)) != 0 { 7 - raw_ty } else { raw_ty };
+                                let row_addr = (tileset_addr
+                                    + (usize::from(curtile & 0x03FF) << 6)
+                                    + (ty << 3))
+                                    & row_mask;
+                                let mut r = u64::from_le_bytes(
+                                    bgvram[row_addr..row_addr + 8].try_into().unwrap(),
+                                );
+                                if (curtile & (1 << 10)) != 0 {
+                                    r = r.swap_bytes();
+                                }
+                                cur_row = r;
+                                if extpal {
+                                    let base = ext_slot_off + usize::from(curtile >> 12) * 256;
+                                    curpal = &ext_pal_all[base..base + 256];
+                                }
+                            }
+                            if cur_row != 0 {
+                                let tx = ((rot_x >> 8) & 7) as u32;
+                                let color = ((cur_row >> (tx * 8)) & 0xFF) as usize;
+                                if color != 0 {
+                                    bot[i] = top[i];
+                                    top[i] = curpal[color] | flag;
+                                }
+                            }
                         }
-                        if (curtile & (1 << 11)) != 0 {
-                            ty = 7 - ty;
+                        rot_x = rot_x.wrapping_add(rot_a);
+                    }
+                } else {
+                    let mut last_tm = usize::MAX;
+                    let mut cur_tile_base = 0usize;
+                    let mut flip_x_xor = 0usize;
+                    let mut flip_y_xor = 0usize;
+                    let mut curpal: &[u32] = std_pal;
+
+                    for i in 0..256 {
+                        if ((rot_x as u32 | rot_y as u32) & overflow_mask) == 0 {
+                            let tx_tile = ((rot_x as u32 & coord_mask) >> 11) as usize;
+                            let ty_tile = ((rot_y as u32 & coord_mask) >> 11) as usize;
+                            let tm =
+                                (tilemap_addr + (((ty_tile << yshift) + tx_tile) << 1)) & bgmask;
+                            if tm != last_tm {
+                                last_tm = tm;
+                                let curtile = read_u16_slice(bgvram, tm);
+                                cur_tile_base = tileset_addr + (usize::from(curtile & 0x03FF) << 6);
+                                flip_x_xor = if (curtile & (1 << 10)) != 0 { 7 } else { 0 };
+                                flip_y_xor = if (curtile & (1 << 11)) != 0 { 7 } else { 0 };
+                                if extpal {
+                                    let base = ext_slot_off + usize::from(curtile >> 12) * 256;
+                                    curpal = &ext_pal_all[base..base + 256];
+                                }
+                            }
+                            let tx = (((rot_x >> 8) & 7) as usize) ^ flip_x_xor;
+                            let ty = (((rot_y >> 8) & 7) as usize) ^ flip_y_xor;
+                            let color = bgvram[(cur_tile_base + (ty << 3) + tx) & bgmask];
+                            if color != 0 {
+                                bot[i] = top[i];
+                                top[i] = curpal[usize::from(color)] | flag;
+                            }
                         }
-                        let color = bgvram[(tileset_addr
-                            + (usize::from(curtile & 0x03FF) << 6)
-                            + (ty << 3)
-                            + tx)
-                            & bgmask];
-                        if color != 0 {
-                            self.draw_pixel_rgb18(i, curpal[usize::from(color)], flag);
-                        }
+                        rot_x = rot_x.wrapping_add(rot_a);
+                        rot_y = rot_y.wrapping_add(rot_c);
                     }
                 }
-                rot_x = rot_x.wrapping_add(rot_a);
-                rot_y = rot_y.wrapping_add(rot_c);
+            } else {
+                let mut last_tm = usize::MAX;
+                let mut cur_tile_base = 0usize;
+                let mut flip_x_xor = 0usize;
+                let mut flip_y_xor = 0usize;
+                let mut curpal: &[u32] = std_pal;
+
+                for i in 0..256 {
+                    if (self.window_mask[i] & win_bit) != 0 {
+                        let (fx, fy) = if mosaic {
+                            let im = i32::from(mos_tbl[i]);
+                            (rot_x.wrapping_sub(im * rot_a), rot_y.wrapping_sub(im * rot_c))
+                        } else {
+                            (rot_x, rot_y)
+                        };
+                        if ((fx as u32 | fy as u32) & overflow_mask) == 0 {
+                            let tx_tile = ((fx as u32 & coord_mask) >> 11) as usize;
+                            let ty_tile = ((fy as u32 & coord_mask) >> 11) as usize;
+                            let tm =
+                                (tilemap_addr + (((ty_tile << yshift) + tx_tile) << 1)) & bgmask;
+                            if tm != last_tm {
+                                last_tm = tm;
+                                let curtile = read_u16_slice(bgvram, tm);
+                                cur_tile_base = tileset_addr + (usize::from(curtile & 0x03FF) << 6);
+                                flip_x_xor = if (curtile & (1 << 10)) != 0 { 7 } else { 0 };
+                                flip_y_xor = if (curtile & (1 << 11)) != 0 { 7 } else { 0 };
+                                if extpal {
+                                    let base = ext_slot_off + usize::from(curtile >> 12) * 256;
+                                    curpal = &ext_pal_all[base..base + 256];
+                                }
+                            }
+                            let tx = (((fx >> 8) & 7) as usize) ^ flip_x_xor;
+                            let ty = (((fy >> 8) & 7) as usize) ^ flip_y_xor;
+                            let color = bgvram[(cur_tile_base + (ty << 3) + tx) & bgmask];
+                            if color != 0 {
+                                self.draw_pixel_rgb18(i, curpal[usize::from(color)], flag);
+                            }
+                        }
+                    }
+                    rot_x = rot_x.wrapping_add(rot_a);
+                    rot_y = rot_y.wrapping_add(rot_c);
+                }
             }
         }
     }
@@ -2046,6 +2270,7 @@ impl Gpu2d {
         const SPRITE_WIDTH: [i32; 16] = [8, 16, 8, 8, 16, 32, 8, 8, 32, 32, 16, 8, 64, 64, 32, 8];
         const SPRITE_HEIGHT: [i32; 16] = [8, 8, 16, 8, 16, 8, 32, 8, 32, 16, 32, 8, 64, 32, 64, 8];
         let oam_base = if self.num != 0 { 0x400usize } else { 0 };
+        self.line_sprite_mask.fill(0);
         let mut count = 0usize;
         for sprnum in 0..128usize {
             let a0 = read_u16_slice(&vram.oam[..], oam_base + sprnum * 8);
@@ -2064,6 +2289,7 @@ impl Gpu2d {
                 continue;
             }
             let a2 = read_u16_slice(&vram.oam[..], oam_base + sprnum * 8 + 4);
+            let raw_y = i32::from(a0 & 0xFF);
             self.active_sprites[count] = ActiveSprite {
                 a0,
                 a1,
@@ -2072,11 +2298,26 @@ impl Gpu2d {
                 height,
                 bound_w,
                 bound_h,
-                raw_y: i32::from(a0 & 0xFF),
+                raw_y,
                 xpos,
                 sprtype,
                 iswin: ((a0 >> 10) & 3) == 2,
             };
+            let bit = 1u128 << count;
+            let y0 = raw_y as usize;
+            let y1 = y0 + bound_h as usize;
+            if y0 < 192 {
+                let end = y1.min(192);
+                for slot in &mut self.line_sprite_mask[y0..end] {
+                    *slot |= bit;
+                }
+            }
+            if y1 > 256 {
+                let wrap_end = (y1 - 256).min(192);
+                for slot in &mut self.line_sprite_mask[..wrap_end] {
+                    *slot |= bit;
+                }
+            }
             count += 1;
         }
         self.active_sprite_count = count;
@@ -2107,6 +2348,11 @@ impl Gpu2d {
             return;
         }
 
+        let mut mask = self.line_sprite_mask[line as usize];
+        if mask == 0 {
+            return;
+        }
+
         if self.num == 0 {
             vram.make_engine_a_obj_coherent();
         } else {
@@ -2114,12 +2360,10 @@ impl Gpu2d {
         }
 
         let mut cleared_obj_line = false;
-        let count = self.active_sprite_count;
-        for idx in 0..count {
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let s = self.active_sprites[idx];
-            if (((line as i32).wrapping_sub(s.raw_y)) & 0xFF) >= s.bound_h {
-                continue;
-            }
 
             if !s.iswin && !cleared_obj_line {
                 self.obj_line.fill(0);
@@ -2479,32 +2723,87 @@ impl Gpu2d {
                     pixels_addr =
                         pixels_addr.wrapping_add((xoff & wmask) << 2).wrapping_add((xoff & 7) >> 1);
                 }
-                while xoff < xend {
-                    let byte = objvram[(pixels_addr as usize) & objmask];
-                    let color = if xflip {
-                        if (xoff & 1) != 0 {
-                            pixels_addr = pixels_addr.wrapping_sub(1);
-                            byte & 0xF
-                        } else {
-                            byte >> 4
+                let objmask = objvram.len() - 1;
+                if !window && xoff < xend {
+                    let count = (xend - xoff) as usize;
+                    let dst = &mut self.obj_line[xpos as usize..xpos as usize + count];
+                    let prio_bits = pixelattr & OBJ_BG_PRIO_MASK;
+                    let transp_or = pixelattr & (OBJ_IS_SPRITE | OBJ_MOSAIC | OBJ_BG_PRIO_MASK);
+                    if xflip {
+                        for slot in dst {
+                            let byte = objvram[(pixels_addr as usize) & objmask];
+                            let color = if (xoff & 1) != 0 {
+                                pixels_addr = pixels_addr.wrapping_sub(1);
+                                byte & 0xF
+                            } else {
+                                byte >> 4
+                            };
+                            let old = *slot;
+                            let old_opaque = (old & OBJ_IS_OPAQUE) != 0;
+                            if color != 0 {
+                                if !old_opaque || prio_bits < (old & OBJ_BG_PRIO_MASK) {
+                                    *slot = u32::from(color) | pixelattr;
+                                }
+                            } else if !old_opaque {
+                                *slot = (old & !(OBJ_MOSAIC | OBJ_BG_PRIO_MASK)) | transp_or;
+                            }
+                            xoff += 1;
+                            if (xoff & 7) == 0 {
+                                pixels_addr = pixels_addr.wrapping_add((-28i32) as u32);
+                            }
                         }
-                    } else if (xoff & 1) != 0 {
-                        pixels_addr = pixels_addr.wrapping_add(1);
-                        byte >> 4
                     } else {
-                        byte & 0xF
-                    };
-                    self.draw_sprite_pixel(
-                        window,
-                        if color != 0 { i32::from(color) } else { -1 },
-                        pixelattr,
-                        xpos as usize,
-                    );
-                    xoff += 1;
-                    xpos += 1;
-                    if (xoff & 7) == 0 {
-                        pixels_addr =
-                            pixels_addr.wrapping_add(if xflip { (-28i32) as u32 } else { 28 });
+                        for slot in dst {
+                            let byte = objvram[(pixels_addr as usize) & objmask];
+                            let color = if (xoff & 1) != 0 {
+                                pixels_addr = pixels_addr.wrapping_add(1);
+                                byte >> 4
+                            } else {
+                                byte & 0xF
+                            };
+                            let old = *slot;
+                            let old_opaque = (old & OBJ_IS_OPAQUE) != 0;
+                            if color != 0 {
+                                if !old_opaque || prio_bits < (old & OBJ_BG_PRIO_MASK) {
+                                    *slot = u32::from(color) | pixelattr;
+                                }
+                            } else if !old_opaque {
+                                *slot = (old & !(OBJ_MOSAIC | OBJ_BG_PRIO_MASK)) | transp_or;
+                            }
+                            xoff += 1;
+                            if (xoff & 7) == 0 {
+                                pixels_addr = pixels_addr.wrapping_add(28);
+                            }
+                        }
+                    }
+                } else {
+                    while xoff < xend {
+                        let byte = objvram[(pixels_addr as usize) & objmask];
+                        let color = if xflip {
+                            if (xoff & 1) != 0 {
+                                pixels_addr = pixels_addr.wrapping_sub(1);
+                                byte & 0xF
+                            } else {
+                                byte >> 4
+                            }
+                        } else if (xoff & 1) != 0 {
+                            pixels_addr = pixels_addr.wrapping_add(1);
+                            byte >> 4
+                        } else {
+                            byte & 0xF
+                        };
+                        self.draw_sprite_pixel(
+                            window,
+                            if color != 0 { i32::from(color) } else { -1 },
+                            pixelattr,
+                            xpos as usize,
+                        );
+                        xoff += 1;
+                        xpos += 1;
+                        if (xoff & 7) == 0 {
+                            pixels_addr =
+                                pixels_addr.wrapping_add(if xflip { (-28i32) as u32 } else { 28 });
+                        }
                     }
                 }
             }

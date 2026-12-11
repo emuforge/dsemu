@@ -75,6 +75,17 @@ pub struct Arm9 {
     pub main_ram_t32: u8,
     /// Uniform Main RAM 32-bit sequential data timing (valid when `main_ram_fast_rw`).
     pub main_ram_t32s: u8,
+    /// True when every 4 KB page of primary Main RAM (`0x0200_0000..0x0240_0000`) has uniform
+    /// execute permission (`entry[3] & 0x80 != 0`) and identical code fetch timing (`entry[0]`).
+    pub main_ram_fast_exec: bool,
+    /// Uniform Main RAM `region_code_cycles` (`entry[0]`, valid when `main_ram_fast_exec`).
+    pub main_ram_rcc: u8,
+    /// True when every 4 KB page of active ITCM (`0..itcm_size.min(32 KB)`) has PU read permission.
+    pub itcm_fast_rd: bool,
+    /// True when every 4 KB page of active ITCM (`0..itcm_size.min(32 KB)`) has uniform PU execute permission.
+    pub itcm_fast_exec: bool,
+    /// Uniform ITCM `region_code_cycles` (`mem_timings[0][0]`, valid when `itcm_fast_exec`).
+    pub itcm_rcc: u8,
 }
 
 #[inline(always)]
@@ -155,26 +166,68 @@ impl Arm9 {
             main_ram_t16: 3,
             main_ram_t32: 3,
             main_ram_t32s: 1,
+            main_ram_fast_exec: false,
+            main_ram_rcc: 1,
+            itcm_fast_rd: false,
+            itcm_fast_exec: false,
+            itcm_rcc: 1,
         }
     }
 
-    /// Recomputes whether primary Main RAM (`0x0200_0000..0x0240_0000`) has uniform RW timings.
+    /// Recomputes whether primary Main RAM (`0x0200_0000..0x0240_0000`) and ITCM have uniform timings.
     fn refresh_main_ram_fast_info(&mut self) {
         self.cp15_epoch = self.cp15_epoch.wrapping_add(1);
         let first = self.mem_timings[0x02000];
-        let mut uniform = (first[1] & 0x80) != 0 && (first[2] & 0x80) != 0;
-        if uniform {
+        let mut uniform_rw = (first[1] & 0x80) != 0 && (first[2] & 0x80) != 0;
+        let mut uniform_exec = (first[3] & 0x80) != 0;
+        if uniform_rw || uniform_exec {
             for entry in &self.mem_timings[0x02001..0x02400] {
-                if entry[1] != first[1] || entry[2] != first[2] || entry[3] != first[3] {
-                    uniform = false;
+                if uniform_rw
+                    && (entry[1] != first[1] || entry[2] != first[2] || entry[3] != first[3])
+                {
+                    uniform_rw = false;
+                }
+                if uniform_exec && (entry[0] != first[0] || (entry[3] & 0x80) == 0) {
+                    uniform_exec = false;
+                }
+                if !uniform_rw && !uniform_exec {
                     break;
                 }
             }
         }
-        self.main_ram_fast_rw = uniform;
+        self.main_ram_fast_rw = uniform_rw;
         self.main_ram_t16 = first[1] & 0x7F;
         self.main_ram_t32 = first[2] & 0x7F;
         self.main_ram_t32s = first[3] & 0x7F;
+        self.main_ram_fast_exec = uniform_exec;
+        self.main_ram_rcc = first[0];
+
+        let itcm_pages = ((self.itcm_size as usize) >> 12).min(0x02000);
+        if itcm_pages > 0 {
+            let f0 = self.mem_timings[0];
+            let mut rd_ok = (f0[1] & 0x80) != 0;
+            let mut ex_ok = (f0[3] & 0x80) != 0;
+            if rd_ok || ex_ok {
+                for entry in &self.mem_timings[1..itcm_pages] {
+                    if rd_ok && (entry[1] & 0x80) == 0 {
+                        rd_ok = false;
+                    }
+                    if ex_ok && (entry[0] != f0[0] || (entry[3] & 0x80) == 0) {
+                        ex_ok = false;
+                    }
+                    if !rd_ok && !ex_ok {
+                        break;
+                    }
+                }
+            }
+            self.itcm_fast_rd = rd_ok;
+            self.itcm_fast_exec = ex_ok;
+            self.itcm_rcc = f0[0];
+        } else {
+            self.itcm_fast_rd = false;
+            self.itcm_fast_exec = false;
+            self.itcm_rcc = 1;
+        }
     }
 
     /// Resets CP15, TCMs, and PU maps.
@@ -240,6 +293,7 @@ impl Arm9 {
             self.dtcm_base = 0xFFFF_FFFF;
             self.dtcm_mask = 0;
         }
+        self.cp15_epoch = self.cp15_epoch.wrapping_add(1);
     }
 
     /// Updates ITCM mapped size from `cp15_control` and `itcm_setting`.
@@ -249,7 +303,7 @@ impl Arm9 {
         } else {
             self.itcm_size = 0;
         }
-        self.cp15_epoch = self.cp15_epoch.wrapping_add(1);
+        self.refresh_main_ram_fast_info();
     }
 
     fn pu_region_span_and_mask(&self, n: u32) -> Option<(usize, usize, u8)> {

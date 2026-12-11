@@ -719,6 +719,8 @@ pub struct Bus {
     pub code_epoch: u64,
     /// Summary dirty region mask: bit 0 = Main RAM, bit 1 = Shared WRAM, bit 2 = ARM7 WRAM.
     pub code_dirty_regions: u8,
+    /// Summary mask of non-zero words in `code_dirty_main` (bit `w` => `code_dirty_main[w] != 0`).
+    pub code_dirty_main_summary: u64,
     /// 1 KB dirty page bitmask for 4 MB Main RAM (`4096` pages = `64 x 64` bits).
     pub code_dirty_main: Box<[u64; 64]>,
     /// 1 KB dirty page bitmask for 32 KB Shared WRAM (`32` pages).
@@ -828,6 +830,7 @@ impl Bus {
             jit_active: false,
             code_epoch: 1,
             code_dirty_regions: 0,
+            code_dirty_main_summary: 0,
             code_dirty_main: Box::new([0u64; 64]),
             code_dirty_swram: 0,
             code_dirty_wram7: 0,
@@ -870,6 +873,7 @@ impl Bus {
         self.arm7_wram.fill(0);
         self.code_epoch = self.code_epoch.wrapping_add(1);
         self.code_dirty_regions = 0;
+        self.code_dirty_main_summary = 0;
         self.code_dirty_main.fill(0);
         self.code_dirty_swram = 0;
         self.code_dirty_wram7 = 0;
@@ -1085,6 +1089,7 @@ impl Bus {
         }
         self.code_epoch = self.code_epoch.wrapping_add(1);
         self.code_dirty_regions = 0;
+        self.code_dirty_main_summary = 0;
         self.code_dirty_main.fill(0);
         self.code_dirty_swram = 0;
         self.code_dirty_wram7 = 0;
@@ -1094,7 +1099,9 @@ impl Bus {
     fn note_main_ram_write(&mut self, addr: u32) {
         if self.jit_active {
             let page = ((addr & MAIN_RAM_MASK) >> 10) as usize;
-            self.code_dirty_main[page >> 6] |= 1u64 << (page & 63);
+            let wi = page >> 6;
+            self.code_dirty_main[wi] |= 1u64 << (page & 63);
+            self.code_dirty_main_summary |= 1u64 << wi;
             self.code_dirty_regions |= 1;
         }
     }
@@ -1513,7 +1520,74 @@ impl Bus {
         self.dmas[idx].running = 1;
         let is_32 = (self.dmas[idx].cnt & (1 << 26)) != 0;
 
-        while self.dmas[idx].iter_count > 0 && !self.dmas[idx].stall {
+        // Fast cycle-exact burst for 32-bit Main RAM -> GXFIFO DMA (most 3D geometry uploads).
+        if is_32
+            && self.dmas[idx].iter_count > 0
+            && !self.dmas[idx].stall
+            && self.dmas[idx].src_addr_inc == 1
+            && self.dmas[idx].dst_addr_inc == 0
+            && (self.dmas[idx].cur_src_addr & 0xFFC0_0000) == 0x0200_0000
+            && (self.dmas[idx].cur_dst_addr & 0xFFFF_FFC0) == 0x0400_0400
+            && self.gpu.gpu3d.geometry_enabled
+        {
+            let mut src = self.dmas[idx].cur_src_addr;
+            let dst = self.dmas[idx].cur_dst_addr;
+            let (src_rgn, src_t) = self.arm9_region_and_timings(src);
+            let (dst_rgn, dst_t) = self.arm9_region_and_timings(dst);
+            let mut iter = self.dmas[idx].iter_count;
+            let mut rem = self.dmas[idx].rem_count;
+            let mut ts = self.cpu_timestamp[0];
+            let target = self.cpu_target[0];
+            let mut seq_cyc: Option<u64> = None;
+
+            while iter > 0 && !self.dmas[idx].stall && (src & 0xFFC0_0000) == 0x0200_0000 {
+                let cyc2 = if burst_start {
+                    burst_start = false;
+                    u64::from(self.dmas[idx].unit_timings9_32(true, src_rgn, src_t, dst_rgn, dst_t))
+                        << 1
+                } else {
+                    *seq_cyc.get_or_insert_with(|| {
+                        u64::from(
+                            self.dmas[idx].unit_timings9_32(false, src_rgn, src_t, dst_rgn, dst_t),
+                        ) << 1
+                    })
+                };
+                ts += cyc2;
+                let off = (src & MAIN_RAM_MASK & !3) as usize;
+                let v = u32::from_le_bytes([
+                    self.main_ram[off],
+                    self.main_ram[off + 1],
+                    self.main_ram[off + 2],
+                    self.main_ram[off + 3],
+                ]);
+                src = src.wrapping_add(4);
+                iter -= 1;
+                rem -= 1;
+                self.cpu_timestamp[0] = ts;
+                let act = self.gpu.gpu3d.write_to_gx_fifo(v);
+                if act.stall || act.unstall || act.fifo_irq.is_some() || act.fifo_dma {
+                    self.dmas[idx].cur_src_addr = src;
+                    self.dmas[idx].iter_count = iter;
+                    self.dmas[idx].rem_count = rem;
+                    self.apply_gx_action(act);
+                    iter = self.dmas[idx].iter_count;
+                    rem = self.dmas[idx].rem_count;
+                    ts = self.cpu_timestamp[0];
+                }
+                if ts >= target {
+                    break;
+                }
+            }
+            self.dmas[idx].cur_src_addr = src;
+            self.dmas[idx].iter_count = iter;
+            self.dmas[idx].rem_count = rem;
+            self.cpu_timestamp[0] = ts;
+        }
+
+        while self.dmas[idx].iter_count > 0
+            && !self.dmas[idx].stall
+            && self.cpu_timestamp[0] < self.cpu_target[0]
+        {
             let (src_rgn, src_t) = self.arm9_region_and_timings(self.dmas[idx].cur_src_addr);
             let (dst_rgn, dst_t) = self.arm9_region_and_timings(self.dmas[idx].cur_dst_addr);
             let cyc = if is_32 {
@@ -1726,6 +1800,7 @@ impl Bus {
             vram: &'a mut crate::gpu::vram::Vram,
             jit_active: bool,
             code_dirty_regions: &'a mut u8,
+            code_dirty_main_summary: &'a mut u64,
             code_dirty_main: &'a mut [u64; 64],
             code_dirty_swram: &'a mut u32,
             code_dirty_wram7: &'a mut u64,
@@ -1785,7 +1860,9 @@ impl Bus {
                         self.main_ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
                         if self.jit_active {
                             let page = off >> 10;
-                            self.code_dirty_main[page >> 6] |= 1u64 << (page & 63);
+                            let wi = page >> 6;
+                            self.code_dirty_main[wi] |= 1u64 << (page & 63);
+                            *self.code_dirty_main_summary |= 1u64 << wi;
                             *self.code_dirty_regions |= 1;
                         }
                     }
@@ -1829,6 +1906,7 @@ impl Bus {
             vram: &mut self.gpu.vram,
             jit_active: self.jit_active,
             code_dirty_regions: &mut self.code_dirty_regions,
+            code_dirty_main_summary: &mut self.code_dirty_main_summary,
             code_dirty_main: &mut self.code_dirty_main,
             code_dirty_swram: &mut self.code_dirty_swram,
             code_dirty_wram7: &mut self.code_dirty_wram7,

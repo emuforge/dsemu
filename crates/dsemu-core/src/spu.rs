@@ -24,6 +24,31 @@ const ADPCM_TABLE: [u16; 89] = [
     0x5771, 0x602F, 0x69CE, 0x7462, 0x7FFF,
 ];
 
+const ADPCM_DIFF_TABLE: [[i32; 8]; 89] = {
+    let mut table = [[0i32; 8]; 89];
+    let mut idx = 0usize;
+    while idx < 89 {
+        let val = ADPCM_TABLE[idx] as i32;
+        let mut nib = 0usize;
+        while nib < 8 {
+            let mut diff = val >> 3;
+            if (nib & 1) != 0 {
+                diff += val >> 2;
+            }
+            if (nib & 2) != 0 {
+                diff += val >> 1;
+            }
+            if (nib & 4) != 0 {
+                diff += val;
+            }
+            table[idx][nib] = diff;
+            nib += 1;
+        }
+        idx += 1;
+    }
+    table
+};
+
 const PSG_TABLE: [[i16; 8]; 8] = [
     [-0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, 0x7FFF],
     [-0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, 0x7FFF, 0x7FFF],
@@ -317,27 +342,15 @@ impl SpuChannel {
                 self.adpcm_cur_byte >>= 4;
             }
 
-            let val = ADPCM_TABLE[self.adpcm_index as usize];
-            let mut diff = val >> 3;
-            if (self.adpcm_cur_byte & 1) != 0 {
-                diff += val >> 2;
-            }
-            if (self.adpcm_cur_byte & 2) != 0 {
-                diff += val >> 1;
-            }
-            if (self.adpcm_cur_byte & 4) != 0 {
-                diff += val;
-            }
-
-            if (self.adpcm_cur_byte & 8) != 0 {
-                self.adpcm_val = (self.adpcm_val - i32::from(diff)).max(-0x7FFF);
+            let nib = (self.adpcm_cur_byte & 0xF) as usize;
+            let diff = ADPCM_DIFF_TABLE[self.adpcm_index as usize][nib & 7];
+            if (nib & 8) != 0 {
+                self.adpcm_val = (self.adpcm_val - diff).max(-0x7FFF);
             } else {
-                self.adpcm_val = (self.adpcm_val + i32::from(diff)).min(0x7FFF);
+                self.adpcm_val = (self.adpcm_val + diff).min(0x7FFF);
             }
 
-            self.adpcm_index = (self.adpcm_index
-                + ADPCM_INDEX_TABLE[(self.adpcm_cur_byte & 7) as usize])
-                .clamp(0, 88);
+            self.adpcm_index = (self.adpcm_index + ADPCM_INDEX_TABLE[nib & 7]).clamp(0, 88);
 
             if (self.pos as u32) == (self.loop_pos << 1) {
                 self.adpcm_val_loop = self.adpcm_val;
@@ -385,19 +398,48 @@ impl SpuChannel {
         }
 
         self.timer = self.timer.wrapping_add(cycles);
-        while (self.timer >> 16) != 0 {
-            self.timer =
-                u32::from(self.timer_reload).wrapping_add(self.timer.wrapping_sub(0x1_0000));
+        if (self.timer >> 16) != 0 {
+            let reload = u32::from(self.timer_reload);
             match kind {
-                0 => self.next_sample_pcm8(read32),
-                1 => self.next_sample_pcm16(read32),
-                2 => self.next_sample_adpcm(read32),
-                3 => self.next_sample_psg(),
-                4 => self.next_sample_noise(),
-                _ => {}
-            }
-            if (self.cnt & (1 << 31)) == 0 {
-                break;
+                0 => {
+                    while (self.timer >> 16) != 0 {
+                        self.timer = reload.wrapping_add(self.timer.wrapping_sub(0x1_0000));
+                        self.next_sample_pcm8(read32);
+                        if (self.cnt & (1 << 31)) == 0 {
+                            break;
+                        }
+                    }
+                }
+                1 => {
+                    while (self.timer >> 16) != 0 {
+                        self.timer = reload.wrapping_add(self.timer.wrapping_sub(0x1_0000));
+                        self.next_sample_pcm16(read32);
+                        if (self.cnt & (1 << 31)) == 0 {
+                            break;
+                        }
+                    }
+                }
+                2 => {
+                    while (self.timer >> 16) != 0 {
+                        self.timer = reload.wrapping_add(self.timer.wrapping_sub(0x1_0000));
+                        self.next_sample_adpcm(read32);
+                        if (self.cnt & (1 << 31)) == 0 {
+                            break;
+                        }
+                    }
+                }
+                3 => {
+                    while (self.timer >> 16) != 0 {
+                        self.timer = reload.wrapping_add(self.timer.wrapping_sub(0x1_0000));
+                        self.next_sample_psg();
+                    }
+                }
+                _ => {
+                    while (self.timer >> 16) != 0 {
+                        self.timer = reload.wrapping_add(self.timer.wrapping_sub(0x1_0000));
+                        self.next_sample_noise();
+                    }
+                }
             }
         }
 
@@ -649,24 +691,48 @@ impl Spu {
 
         if (self.cnt & (1 << 15)) != 0 {
             let mut read32 = |addr: u32| bus.read32(addr);
-            let ch0 = self.channels[0].do_run(spu_cycles, &mut read32);
-            let ch1 = self.channels[1].do_run(spu_cycles, &mut read32);
-            let ch2 = self.channels[2].do_run(spu_cycles, &mut read32);
-            let ch3 = self.channels[3].do_run(spu_cycles, &mut read32);
+            let ch0 = if (self.channels[0].cnt & (1 << 31)) != 0 {
+                self.channels[0].do_run(spu_cycles, &mut read32)
+            } else {
+                0
+            };
+            let ch1 = if (self.channels[1].cnt & (1 << 31)) != 0 {
+                self.channels[1].do_run(spu_cycles, &mut read32)
+            } else {
+                0
+            };
+            let ch2 = if (self.channels[2].cnt & (1 << 31)) != 0 {
+                self.channels[2].do_run(spu_cycles, &mut read32)
+            } else {
+                0
+            };
+            let ch3 = if (self.channels[3].cnt & (1 << 31)) != 0 {
+                self.channels[3].do_run(spu_cycles, &mut read32)
+            } else {
+                0
+            };
 
-            self.channels[0].pan_output(ch0, &mut left, &mut right);
-            self.channels[2].pan_output(ch2, &mut left, &mut right);
+            if ch0 != 0 {
+                self.channels[0].pan_output(ch0, &mut left, &mut right);
+            }
+            if ch2 != 0 {
+                self.channels[2].pan_output(ch2, &mut left, &mut right);
+            }
 
-            if (self.cnt & (1 << 12)) == 0 {
+            if ch1 != 0 && (self.cnt & (1 << 12)) == 0 {
                 self.channels[1].pan_output(ch1, &mut left, &mut right);
             }
-            if (self.cnt & (1 << 13)) == 0 {
+            if ch3 != 0 && (self.cnt & (1 << 13)) == 0 {
                 self.channels[3].pan_output(ch3, &mut left, &mut right);
             }
 
             for ch in &mut self.channels[4..16] {
-                let s = ch.do_run(spu_cycles, &mut read32);
-                ch.pan_output(s, &mut left, &mut right);
+                if (ch.cnt & (1 << 31)) != 0 {
+                    let s = ch.do_run(spu_cycles, &mut read32);
+                    if s != 0 {
+                        ch.pan_output(s, &mut left, &mut right);
+                    }
+                }
             }
 
             let mut write32 = |addr: u32, val: u32| bus.write32(addr, val);

@@ -258,6 +258,22 @@ fn clip_against_plane<const COMP: usize, const ATTRIBS: bool>(
     mut nverts: usize,
     clip_start: usize,
 ) -> usize {
+    let mut needs_clip = false;
+    for vtx in &vertices[clip_start..nverts] {
+        let p = vtx.position[COMP];
+        let w = vtx.position[3];
+        if p > w || p < -w {
+            if COMP == 2 && p > w && (cur_poly_attr & (1 << 12)) == 0 {
+                return 0;
+            }
+            needs_clip = true;
+            break;
+        }
+    }
+    if !needs_clip {
+        return nverts;
+    }
+
     let mut temp = [Vertex::default(); 10];
     let mut c = clip_start;
     if clip_start == 2 {
@@ -327,6 +343,25 @@ fn clip_polygon<const ATTRIBS: bool>(
     mut nverts: usize,
     clip_start: usize,
 ) -> usize {
+    let mut all_inside = true;
+    for vtx in &vertices[clip_start..nverts] {
+        let w = vtx.position[3];
+        let nw = -w;
+        if vtx.position[0] > w
+            || vtx.position[0] < nw
+            || vtx.position[1] > w
+            || vtx.position[1] < nw
+            || vtx.position[2] > w
+            || vtx.position[2] < nw
+        {
+            all_inside = false;
+            break;
+        }
+    }
+    if all_inside {
+        return nverts;
+    }
+
     nverts = clip_against_plane::<2, ATTRIBS>(cur_poly_attr, vertices, nverts, clip_start);
     nverts = clip_against_plane::<1, ATTRIBS>(cur_poly_attr, vertices, nverts, clip_start);
     nverts = clip_against_plane::<0, ATTRIBS>(cur_poly_attr, vertices, nverts, clip_start);
@@ -922,8 +957,25 @@ impl Gpu3d {
         for vtx in &mut clipped[clip_start..nverts] {
             vtx.position[3] &= 0x00FF_FFFF;
             let w = vtx.position[3] as u32;
-            let (pos_x, pos_y) = if w == 0 {
-                (0u32, 0u32)
+            if w == 0 {
+                vtx.final_position[0] = 0;
+                vtx.final_position[1] = 0;
+            } else if w <= 0xFFFF && vtx.position[0] >= -(w as i32) && vtx.position[1] <= w as i32 {
+                // Single unsigned division per axis yields exact `hires_position` and `final_position`
+                // (`((A << 4) / D) >> 4 == A / D` for all non-negative A and D > 0).
+                let px = (vtx.position[0] + w as i32) as u64;
+                let py = (-vtx.position[1] + w as i32) as u64;
+                let den = u64::from(w) << 1;
+                let hx_q = ((px * u64::from(self.viewport[4])) << 4) / den;
+                let hy_q = ((py * u64::from(self.viewport[5])) << 4) / den;
+                let pos_x = ((hx_q >> 4) as u32).wrapping_add(self.viewport[0]);
+                let pos_y = ((hy_q >> 4) as u32).wrapping_add(self.viewport[3]);
+                vtx.final_position[0] = (pos_x & 0x1FF) as i32;
+                vtx.final_position[1] = (pos_y & 0xFF) as i32;
+                vtx.hires_position[0] =
+                    ((hx_q as u32).wrapping_add(self.viewport[0] << 4) & 0x1FFF) as i32;
+                vtx.hires_position[1] =
+                    ((hy_q as u32).wrapping_add(self.viewport[3] << 4) & 0xFFF) as i32;
             } else {
                 let mut px = (vtx.position[0] as u32).wrapping_add(w);
                 let mut py = ((-vtx.position[1]) as u32).wrapping_add(w);
@@ -934,15 +986,13 @@ impl Gpu3d {
                     den >>= 1;
                 }
                 den <<= 1;
-                (
-                    (px.wrapping_mul(self.viewport[4]) / den).wrapping_add(self.viewport[0]),
-                    (py.wrapping_mul(self.viewport[5]) / den).wrapping_add(self.viewport[3]),
-                )
-            };
-            vtx.final_position[0] = (pos_x & 0x1FF) as i32;
-            vtx.final_position[1] = (pos_y & 0xFF) as i32;
+                let pos_x =
+                    (px.wrapping_mul(self.viewport[4]) / den).wrapping_add(self.viewport[0]);
+                let pos_y =
+                    (py.wrapping_mul(self.viewport[5]) / den).wrapping_add(self.viewport[3]);
+                vtx.final_position[0] = (pos_x & 0x1FF) as i32;
+                vtx.final_position[1] = (pos_y & 0xFF) as i32;
 
-            if w != 0 {
                 let den64 = i64::from(w) << 1;
                 let hx = (((i64::from(vtx.position[0]) + i64::from(w))
                     * i64::from(self.viewport[4]))
@@ -1428,8 +1478,8 @@ impl Gpu3d {
         act
     }
 
-    fn cmd_fifo_read(&mut self) -> (CmdFifoEntry, GxAction) {
-        let mut act = GxAction::default();
+    #[inline]
+    fn cmd_fifo_read(&mut self, act: &mut GxAction, refilled: &mut bool) -> CmdFifoEntry {
         let ret = self.cmd_pipe.read();
         if self.cmd_pipe.level() <= 2 {
             if !self.cmd_fifo.is_empty() {
@@ -1453,9 +1503,9 @@ impl Gpu3d {
             if self.cmd_fifo.level() < 128 {
                 act.fifo_dma = true;
             }
-            act.fifo_irq = Some(self.fifo_irq_state());
+            *refilled = true;
         }
-        (ret, act)
+        ret
     }
 
     /// Computes whether ARM9 `IRQ_GXFIFO` (bit 21) should be asserted.
@@ -1476,8 +1526,8 @@ impl Gpu3d {
         self.cmd_fifo.level() < 128
     }
 
-    fn execute_command(&mut self) -> GxAction {
-        let (entry, act) = self.cmd_fifo_read();
+    fn execute_command(&mut self, act: &mut GxAction, refilled: &mut bool) {
+        let entry = self.cmd_fifo_read(act, refilled);
         let req = usize::from(CMD_NUM_PARAMS[usize::from(entry.command)]);
         if req <= 1 {
             match entry.command {
@@ -1983,7 +2033,6 @@ impl Gpu3d {
                 }
             }
         }
-        act
     }
 
     fn finish_work(&mut self, cycles: i32) {
@@ -2012,17 +2061,22 @@ impl Gpu3d {
         self.cycle_count -= cycles;
         self.timestamp = sys_ts;
 
+        let mut refilled = false;
         if self.cycle_count <= 0 {
             while self.cycle_count <= 0 && !self.cmd_pipe.is_empty() {
-                if self.num_push_pop_commands == 0 {
-                    self.gx_stat &= !(1 << 14);
+                if (self.gx_stat & ((1 << 14) | 1)) != 0 {
+                    if self.num_push_pop_commands == 0 {
+                        self.gx_stat &= !(1 << 14);
+                    }
+                    if self.num_test_commands == 0 {
+                        self.gx_stat &= !(1 << 0);
+                    }
                 }
-                if self.num_test_commands == 0 {
-                    self.gx_stat &= !(1 << 0);
-                }
-                let sub = self.execute_command();
-                act.merge(sub);
+                self.execute_command(&mut act, &mut refilled);
             }
+        }
+        if refilled {
+            act.fifo_irq = Some(self.fifo_irq_state());
         }
 
         if self.cycle_count <= 0 && self.cmd_pipe.is_empty() {
@@ -2117,7 +2171,8 @@ impl Gpu3d {
         }
     }
 
-    fn write_to_gx_fifo(&mut self, val: u32) -> GxAction {
+    #[inline]
+    pub(crate) fn write_to_gx_fifo(&mut self, val: u32) -> GxAction {
         let mut act = GxAction::default();
         if self.num_commands == 0 {
             self.num_commands = 4;
