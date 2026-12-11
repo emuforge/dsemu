@@ -29,6 +29,8 @@ on dsemu belongs in its compatibility database on emuforge.org, and never here.
   seeding, DS firmware system language and favorite color settings, savestates, battery save
   persistence, controls menu, and Linux desktop metadata (`packaging/linux/`).
 - `apps/dsemu-libretro`: libretro core via `forge-libretro`, verified with `forge-libretro-check`.
+- `apps/dsemu-wasm`: WebAssembly core via `forge-wasm` (`wasm32-unknown-unknown`, zero-import ABI,
+  automatic interpreter fallback).
 - `apps/dsemu-dev`: headless developer CLI (`run` for lockstep state/framebuffer hashes and PPM
   dumps, `bench`, `vk-bench`, `vk-compare`, `jit-compare`, `jit-bench`, and `state-bench`).
 - `apps/dsemu-lab`: `forge-sweep` compatibility and determinism lab using lowercase SHA-1 of the
@@ -50,9 +52,9 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 | | Missing |
 |---|---|
-| 3 (wrapping) | C API (`forge-c`) and WebAssembly (`apps/dsemu-wasm`) not built yet |
+| 3 (wrapping) | C API (`forge-c`) not built yet |
 | 6 (compatibility database) | Library sweep and publication to `dsemu-compatibility` not run yet |
-| 9 (releases) | Android packaging and CI release workflow not enabled yet |
+| 9 (releases) | Waiting on first Nightly CI release run after push to `main` |
 
 ## Known gaps and guesses
 

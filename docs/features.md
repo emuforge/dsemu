@@ -9,7 +9,7 @@ that every emuforge core has, and emulates the Nintendo DS's hardware. **State**
 
 | Feature | State |
 |---|---|
-| One binary with standard wrapping: standalone, `--core`, and libretro | done (C API planned) |
+| One binary with standard wrapping: standalone, `--core`, libretro, and WebAssembly (`dsemu-wasm`) | done (C API planned) |
 | A game from its file on the command line (`.nds`, `.zip`), and the base's options | done |
 | The menu overlay, from forge: pause, savestates, controls, settings, reset and quit | done |
 | Window and fullscreen, aspect ratio, integer scaling, VSync, frame rate on screen, screenshots | done |
