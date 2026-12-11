@@ -666,11 +666,24 @@ fn state_gpu2d(g: &mut Gpu2d, io: &mut StateIo) {
         evy,
         bg_obj_line: _,
         window_mask: _,
+        window_mask_is_all_ff,
         obj_line: _,
         obj_window: _,
+        obj_window_dirty,
+        obj_prio_mask,
         num_sprites,
+        cached_oam_gen,
+        active_sprites: _,
+        active_sprite_count,
         output_line: _,
     } = g;
+    if io.loading() {
+        *window_mask_is_all_ff = false;
+        *obj_window_dirty = true;
+        *obj_prio_mask = 0x0F;
+        *cached_oam_gen = 0;
+        *active_sprite_count = 0;
+    }
     state_usize(num, io);
     enabled.state(io);
     disp_cnt.state(io);

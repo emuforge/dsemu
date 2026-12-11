@@ -23,13 +23,34 @@ pub const VRAM_SIZES: [usize; 9] = [
     16 * 1024,
 ];
 
+/// Converts a 15-bit DS palette color (with bit 15 as green LSB) to 18-bit `R | G<<8 | B<<16`.
+#[inline(always)]
+pub(crate) const fn rgb15_to_18(color: u16) -> u32 {
+    let c = color as u32;
+    let r = (c & 0x001F) << 1;
+    let g = ((c & 0x03E0) << 4) | ((c & 0x8000) >> 7);
+    let b = (c & 0x7C00) << 7;
+    r | g | b
+}
+
+#[inline]
+fn convert_pal_bytes_to_rgb18(src: &[u8], dst: &mut [u32]) {
+    for (d, &pair) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+        *d = rgb15_to_18(u16::from_le_bytes(pair));
+    }
+}
+
 /// All VRAM banks, Palette RAM, OAM, bank mappings, and flat software-renderer caches.
 #[derive(Clone)]
 pub struct Vram {
     /// Palette RAM (2 KB: `0x000..0x200` BG A, `0x200..0x400` OBJ A, `0x400..0x600` BG B, `0x600..0x800` OBJ B).
     pub palette: Box<[u8; 2 * 1024]>,
+    /// Pre-converted 18-bit RGB palette cache (1024 entries matching `palette`).
+    pub palette_rgb18: Box<[u32; 1024]>,
     /// Object Attribute Memory (2 KB: `0x000..0x400` Engine A, `0x400..0x800` Engine B).
     pub oam: Box<[u8; 2 * 1024]>,
+    /// Monotonic generation counters for Engine A/B OAM writes.
+    pub(crate) oam_gen: [u32; 2],
 
     /// Raw VRAM banks A..I (heap-allocated to avoid stack overflow).
     pub banks: [Box<[u8]>; 9],
@@ -86,6 +107,14 @@ pub struct Vram {
     pub flat_aobj_ext_pal: Box<[u8; 8 * 1024]>,
     /// Flat coherent VRAM mirror for Engine B OBJ extended palette (8 KB).
     pub flat_bobj_ext_pal: Box<[u8; 8 * 1024]>,
+    /// Pre-converted 18-bit RGB cache for Engine A BG extended palettes.
+    pub flat_abg_ext_pal_rgb18: Box<[u32; 16 * 1024]>,
+    /// Pre-converted 18-bit RGB cache for Engine B BG extended palettes.
+    pub flat_bbg_ext_pal_rgb18: Box<[u32; 16 * 1024]>,
+    /// Pre-converted 18-bit RGB cache for Engine A OBJ extended palette.
+    pub flat_aobj_ext_pal_rgb18: Box<[u32; 4 * 1024]>,
+    /// Pre-converted 18-bit RGB cache for Engine B OBJ extended palette.
+    pub flat_bobj_ext_pal_rgb18: Box<[u32; 4 * 1024]>,
     /// Flat coherent VRAM mirror for 3D textures (512 KB).
     pub flat_texture: Box<[u8; 512 * 1024]>,
     /// Flat coherent VRAM mirror for 3D texture palettes (128 KB).
@@ -104,7 +133,9 @@ impl Vram {
     pub fn new() -> Self {
         let mut vram = Self {
             palette: Box::new([0u8; 2 * 1024]),
+            palette_rgb18: vec![0u32; 1024].into_boxed_slice().try_into().unwrap(),
             oam: Box::new([0u8; 2 * 1024]),
+            oam_gen: [1; 2],
             banks: core::array::from_fn(|i| vec![0u8; VRAM_SIZES[i]].into_boxed_slice()),
             vram_cnt: [0; 9],
             vram_stat: 0,
@@ -140,6 +171,10 @@ impl Vram {
             flat_bbg_ext_pal: vec![0u8; 32 * 1024].into_boxed_slice().try_into().unwrap(),
             flat_aobj_ext_pal: vec![0u8; 8 * 1024].into_boxed_slice().try_into().unwrap(),
             flat_bobj_ext_pal: vec![0u8; 8 * 1024].into_boxed_slice().try_into().unwrap(),
+            flat_abg_ext_pal_rgb18: vec![0u32; 16 * 1024].into_boxed_slice().try_into().unwrap(),
+            flat_bbg_ext_pal_rgb18: vec![0u32; 16 * 1024].into_boxed_slice().try_into().unwrap(),
+            flat_aobj_ext_pal_rgb18: vec![0u32; 4 * 1024].into_boxed_slice().try_into().unwrap(),
+            flat_bobj_ext_pal_rgb18: vec![0u32; 4 * 1024].into_boxed_slice().try_into().unwrap(),
             flat_texture: vec![0u8; 512 * 1024].into_boxed_slice().try_into().unwrap(),
             flat_tex_pal: vec![0u8; 128 * 1024].into_boxed_slice().try_into().unwrap(),
         };
@@ -150,7 +185,10 @@ impl Vram {
     /// Resets all VRAM banks, Palette, OAM, mappings, and dirty caches.
     pub fn reset(&mut self) {
         self.palette.fill(0);
+        self.palette_rgb18.fill(0);
         self.oam.fill(0);
+        self.oam_gen[0] = self.oam_gen[0].wrapping_add(1);
+        self.oam_gen[1] = self.oam_gen[1].wrapping_add(1);
         for bank in &mut self.banks {
             bank.fill(0);
         }
@@ -198,6 +236,9 @@ impl Vram {
         self.map_vram_h(saved[7]);
         self.map_vram_i(saved[8]);
         self.reset_cache();
+        convert_pal_bytes_to_rgb18(&self.palette[..], &mut self.palette_rgb18[..]);
+        self.oam_gen[0] = self.oam_gen[0].wrapping_add(1);
+        self.oam_gen[1] = self.oam_gen[1].wrapping_add(1);
         self.dirty_bank = [[u64::MAX; 4]; 9];
         self.dirty_any = 0x1FF;
     }
@@ -224,6 +265,10 @@ impl Vram {
         self.flat_bbg_ext_pal.fill(0);
         self.flat_aobj_ext_pal.fill(0);
         self.flat_bobj_ext_pal.fill(0);
+        self.flat_abg_ext_pal_rgb18.fill(0);
+        self.flat_bbg_ext_pal_rgb18.fill(0);
+        self.flat_aobj_ext_pal_rgb18.fill(0);
+        self.flat_bobj_ext_pal_rgb18.fill(0);
         self.flat_texture.fill(0);
         self.flat_tex_pal.fill(0);
     }
@@ -919,12 +964,16 @@ impl Vram {
     pub fn write_palette16(&mut self, addr: u32, val: u16) {
         let off = (addr & 0x7FE) as usize;
         self.palette[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        self.palette_rgb18[off >> 1] = rgb15_to_18(val);
     }
     /// Writes 32 bits to Palette RAM.
     #[inline]
     pub fn write_palette32(&mut self, addr: u32, val: u32) {
         let off = (addr & 0x7FC) as usize;
         self.palette[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        let idx = off >> 1;
+        self.palette_rgb18[idx] = rgb15_to_18(val as u16);
+        self.palette_rgb18[idx + 1] = rgb15_to_18((val >> 16) as u16);
     }
 
     /// Reads 8 bits from OAM (`0x07000000..`).
@@ -952,12 +1001,16 @@ impl Vram {
     pub fn write_oam16(&mut self, addr: u32, val: u16) {
         let off = (addr & 0x7FE) as usize;
         self.oam[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        let eng = off >> 10;
+        self.oam_gen[eng] = self.oam_gen[eng].wrapping_add(1);
     }
     /// Writes 32 bits to OAM.
     #[inline]
     pub fn write_oam32(&mut self, addr: u32, val: u32) {
         let off = (addr & 0x7FC) as usize;
         self.oam[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        let eng = off >> 10;
+        self.oam_gen[eng] = self.oam_gen[eng].wrapping_add(1);
     }
 
     // ---- Flat VRAM cache synchronization ----
@@ -1127,7 +1180,7 @@ impl Vram {
             16 * 1024,
             None,
         );
-        Self::sync_flat(
+        if Self::sync_flat(
             &self.banks,
             &mut self.dirty_bank,
             &mut self.dirty_any,
@@ -1136,8 +1189,13 @@ impl Vram {
             &mut self.cached_abg_ext_pal,
             8 * 1024,
             Some(0x7FFF),
-        );
-        Self::sync_flat(
+        ) {
+            convert_pal_bytes_to_rgb18(
+                &self.flat_abg_ext_pal[..],
+                &mut self.flat_abg_ext_pal_rgb18[..],
+            );
+        }
+        if Self::sync_flat(
             &self.banks,
             &mut self.dirty_bank,
             &mut self.dirty_any,
@@ -1146,7 +1204,12 @@ impl Vram {
             &mut self.cached_aobj_ext_pal,
             8 * 1024,
             Some(0x1FFF),
-        );
+        ) {
+            convert_pal_bytes_to_rgb18(
+                &self.flat_aobj_ext_pal[..],
+                &mut self.flat_aobj_ext_pal_rgb18[..],
+            );
+        }
     }
 
     /// Makes Engine B BG + BGExtPal + OBJExtPal flat mirrors coherent.
@@ -1161,7 +1224,7 @@ impl Vram {
             16 * 1024,
             None,
         );
-        Self::sync_flat(
+        if Self::sync_flat(
             &self.banks,
             &mut self.dirty_bank,
             &mut self.dirty_any,
@@ -1170,8 +1233,13 @@ impl Vram {
             &mut self.cached_bbg_ext_pal,
             8 * 1024,
             Some(0x7FFF),
-        );
-        Self::sync_flat(
+        ) {
+            convert_pal_bytes_to_rgb18(
+                &self.flat_bbg_ext_pal[..],
+                &mut self.flat_bbg_ext_pal_rgb18[..],
+            );
+        }
+        if Self::sync_flat(
             &self.banks,
             &mut self.dirty_bank,
             &mut self.dirty_any,
@@ -1180,7 +1248,12 @@ impl Vram {
             &mut self.cached_bobj_ext_pal,
             8 * 1024,
             Some(0x1FFF),
-        );
+        ) {
+            convert_pal_bytes_to_rgb18(
+                &self.flat_bobj_ext_pal[..],
+                &mut self.flat_bobj_ext_pal_rgb18[..],
+            );
+        }
     }
 
     /// Makes Engine A OBJ flat mirror coherent.
