@@ -16,12 +16,13 @@ homepage = "https://emuforge.org/emulators/dsemu/"
 publish = false
 
 [workspace.dependencies]
-forge-state = { git = "https://github.com/emuforge/forge", rev = "7df014fb753e0592cf3e229de06725768d71afe1" }
-forge-app = { git = "https://github.com/emuforge/forge", rev = "7df014fb753e0592cf3e229de06725768d71afe1" }
-forge-libretro = { git = "https://github.com/emuforge/forge", rev = "7df014fb753e0592cf3e229de06725768d71afe1" }
-forge-wasm = { git = "https://github.com/emuforge/forge", rev = "7df014fb753e0592cf3e229de06725768d71afe1" }
-forge-sweep = { git = "https://github.com/emuforge/forge", rev = "7df014fb753e0592cf3e229de06725768d71afe1" }
-forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "7df014fb753e0592cf3e229de06725768d71afe1" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3" }
+forge-libretro = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3" }
+forge-wasm = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3" }
+forge-sweep = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3" }
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

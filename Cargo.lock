@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "ab_glyph"
-version = "0.2.32"
+version = "0.2.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01c0457472c38ea5bd1c3b5ada5e368271cb550be7a4ca4a0b4634e9913f6cc2"
+checksum = "b197ad61b81eb8cd7e6feaab2e6c3bbca6c3a6f0ab37555c193658a7ff2bffe9"
 dependencies = [
  "ab_glyph_rasterizer",
  "owned_ttf_parser",
@@ -239,9 +239,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.13.0"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
+checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -703,6 +703,7 @@ name = "dsemu-libretro"
 version = "0.1.0"
 dependencies = [
  "dsemu",
+ "forge-c",
  "forge-libretro",
 ]
 
@@ -772,9 +773,9 @@ checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.17"
+version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
+checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flate2"
@@ -823,7 +824,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 [[package]]
 name = "forge-app"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7df014fb753e0592cf3e229de06725768d71afe1#7df014fb753e0592cf3e229de06725768d71afe1"
+source = "git+https://github.com/emuforge/forge?rev=110799e6e9c6a8b05a1ca07a2208221e03e758e3#110799e6e9c6a8b05a1ca07a2208221e03e758e3"
 dependencies = [
  "android-activity",
  "block2 0.6.2",
@@ -858,9 +859,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-c"
+version = "0.2.0"
+source = "git+https://github.com/emuforge/forge?rev=110799e6e9c6a8b05a1ca07a2208221e03e758e3#110799e6e9c6a8b05a1ca07a2208221e03e758e3"
+dependencies = [
+ "forge-app",
+ "forge-menu",
+ "libloading",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "forge-disc"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7df014fb753e0592cf3e229de06725768d71afe1#7df014fb753e0592cf3e229de06725768d71afe1"
+source = "git+https://github.com/emuforge/forge?rev=110799e6e9c6a8b05a1ca07a2208221e03e758e3#110799e6e9c6a8b05a1ca07a2208221e03e758e3"
 dependencies = [
  "chd",
  "crc32fast",
@@ -871,7 +885,7 @@ dependencies = [
 [[package]]
 name = "forge-jit-memory"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7df014fb753e0592cf3e229de06725768d71afe1#7df014fb753e0592cf3e229de06725768d71afe1"
+source = "git+https://github.com/emuforge/forge?rev=110799e6e9c6a8b05a1ca07a2208221e03e758e3#110799e6e9c6a8b05a1ca07a2208221e03e758e3"
 dependencies = [
  "libc",
 ]
@@ -879,7 +893,7 @@ dependencies = [
 [[package]]
 name = "forge-lab"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7df014fb753e0592cf3e229de06725768d71afe1#7df014fb753e0592cf3e229de06725768d71afe1"
+source = "git+https://github.com/emuforge/forge?rev=110799e6e9c6a8b05a1ca07a2208221e03e758e3#110799e6e9c6a8b05a1ca07a2208221e03e758e3"
 dependencies = [
  "serde",
  "serde_json",
@@ -889,7 +903,7 @@ dependencies = [
 [[package]]
 name = "forge-libretro"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7df014fb753e0592cf3e229de06725768d71afe1#7df014fb753e0592cf3e229de06725768d71afe1"
+source = "git+https://github.com/emuforge/forge?rev=110799e6e9c6a8b05a1ca07a2208221e03e758e3#110799e6e9c6a8b05a1ca07a2208221e03e758e3"
 dependencies = [
  "forge-app",
  "forge-disc",
@@ -902,12 +916,12 @@ dependencies = [
 [[package]]
 name = "forge-menu"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7df014fb753e0592cf3e229de06725768d71afe1#7df014fb753e0592cf3e229de06725768d71afe1"
+source = "git+https://github.com/emuforge/forge?rev=110799e6e9c6a8b05a1ca07a2208221e03e758e3#110799e6e9c6a8b05a1ca07a2208221e03e758e3"
 
 [[package]]
 name = "forge-pulse"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7df014fb753e0592cf3e229de06725768d71afe1#7df014fb753e0592cf3e229de06725768d71afe1"
+source = "git+https://github.com/emuforge/forge?rev=110799e6e9c6a8b05a1ca07a2208221e03e758e3#110799e6e9c6a8b05a1ca07a2208221e03e758e3"
 dependencies = [
  "log",
  "pulseaudio",
@@ -916,12 +930,12 @@ dependencies = [
 [[package]]
 name = "forge-state"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7df014fb753e0592cf3e229de06725768d71afe1#7df014fb753e0592cf3e229de06725768d71afe1"
+source = "git+https://github.com/emuforge/forge?rev=110799e6e9c6a8b05a1ca07a2208221e03e758e3#110799e6e9c6a8b05a1ca07a2208221e03e758e3"
 
 [[package]]
 name = "forge-sweep"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7df014fb753e0592cf3e229de06725768d71afe1#7df014fb753e0592cf3e229de06725768d71afe1"
+source = "git+https://github.com/emuforge/forge?rev=110799e6e9c6a8b05a1ca07a2208221e03e758e3#110799e6e9c6a8b05a1ca07a2208221e03e758e3"
 dependencies = [
  "forge-lab",
  "jpeg-encoder",
@@ -932,7 +946,7 @@ dependencies = [
 [[package]]
 name = "forge-wasm"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7df014fb753e0592cf3e229de06725768d71afe1#7df014fb753e0592cf3e229de06725768d71afe1"
+source = "git+https://github.com/emuforge/forge?rev=110799e6e9c6a8b05a1ca07a2208221e03e758e3#110799e6e9c6a8b05a1ca07a2208221e03e758e3"
 dependencies = [
  "forge-app",
  "log",
@@ -942,7 +956,7 @@ dependencies = [
 [[package]]
 name = "forge-zip"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7df014fb753e0592cf3e229de06725768d71afe1#7df014fb753e0592cf3e229de06725768d71afe1"
+source = "git+https://github.com/emuforge/forge?rev=110799e6e9c6a8b05a1ca07a2208221e03e758e3#110799e6e9c6a8b05a1ca07a2208221e03e758e3"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -1229,9 +1243,9 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "indexmap"
-version = "2.14.2"
+version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
@@ -1533,9 +1547,9 @@ dependencies = [
 
 [[package]]
 name = "mio"
-version = "1.2.5"
+version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20521a903f02b0a573cd6840e9d0a5a0cc043d361fe924092cd70f8556cc9c4a"
+checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
 dependencies = [
  "libc",
  "log",
@@ -2038,9 +2052,9 @@ dependencies = [
 
 [[package]]
 name = "owned_ttf_parser"
-version = "0.25.1"
+version = "0.25.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
+checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
 dependencies = [
  "ttf-parser",
 ]
@@ -2229,9 +2243,9 @@ dependencies = [
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.3"
+version = "2.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
+checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
 
 [[package]]
 name = "rustc_version"
@@ -2568,9 +2582,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "pin-project-lite",
 ]
@@ -2617,9 +2631,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-core"
-version = "0.1.36"
+version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
+checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "ttf-parser"

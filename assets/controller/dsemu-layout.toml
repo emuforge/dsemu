@@ -1,0 +1,163 @@
+version = 1
+emulator = "dsemu"
+viewbox = [400, 260]
+
+[[control]]
+id = "up"
+label = "Up"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.265
+y = 0.638
+r = 0.024
+analog = false
+
+[[control]]
+id = "down"
+label = "Down"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.265
+y = 0.762
+r = 0.024
+analog = false
+
+[[control]]
+id = "left"
+label = "Left"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.225
+y = 0.700
+r = 0.024
+analog = false
+
+[[control]]
+id = "right"
+label = "Right"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.305
+y = 0.700
+r = 0.024
+analog = false
+
+[[control]]
+id = "l"
+label = "L"
+group = "shoulder"
+shape = "pill"
+x = 0.145
+y = 0.565
+r = 0.036
+w = 0.080
+h = 0.100
+analog = false
+
+[[control]]
+id = "r"
+label = "R"
+group = "shoulder"
+shape = "pill"
+x = 0.855
+y = 0.565
+r = 0.036
+w = 0.080
+h = 0.100
+analog = false
+
+[[control]]
+id = "start"
+label = "Start"
+group = "center"
+shape = "circle"
+x = 0.695
+y = 0.862
+r = 0.022
+analog = false
+
+[[control]]
+id = "select"
+label = "Select"
+group = "center"
+shape = "circle"
+x = 0.765
+y = 0.862
+r = 0.022
+analog = false
+
+[[control]]
+id = "a"
+label = "A"
+group = "face"
+shape = "circle"
+x = 0.780
+y = 0.685
+r = 0.024
+analog = false
+
+[[control]]
+id = "b"
+label = "B"
+group = "face"
+shape = "circle"
+x = 0.735
+y = 0.754
+r = 0.024
+analog = false
+
+[[control]]
+id = "x"
+label = "X"
+group = "face"
+shape = "circle"
+x = 0.735
+y = 0.615
+r = 0.024
+analog = false
+
+[[control]]
+id = "y"
+label = "Y"
+group = "face"
+shape = "circle"
+x = 0.690
+y = 0.685
+r = 0.024
+analog = false
+
+[[control]]
+id = "lid"
+label = "Lid"
+group = "center"
+shape = "pill"
+x = 0.260
+y = 0.473
+r = 0.028
+w = 0.070
+h = 0.046
+analog = false
+
+[[control]]
+id = "blow_mic"
+label = "Blow Mic"
+group = "center"
+shape = "pill"
+x = 0.500
+y = 0.473
+r = 0.028
+w = 0.070
+h = 0.046
+analog = false
+
+[[control]]
+id = "swap_screens"
+label = "Swap Screens"
+group = "center"
+shape = "pill"
+x = 0.740
+y = 0.473
+r = 0.028
+w = 0.070
+h = 0.046
+analog = false

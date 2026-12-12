@@ -19,3 +19,4 @@ crate-type = ["cdylib"]
 [dependencies]
 dsemu = { path = "../dsemu", default-features = false }
 forge-libretro.workspace = true
+forge-c.workspace = true

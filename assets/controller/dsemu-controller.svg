@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 260" aria-label="Nintendo DS Dual-Screen Handheld">
+  <defs>
+    <linearGradient id="dsShell" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="dsLcd" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E3A5F"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+  </defs>
+  <!-- L and R shoulder buttons flanking the upper lower-deck corners -->
+  <rect x="44" y="134" width="32" height="26" rx="8" fill="#475569" stroke="#CBD5E1" stroke-width="1.8"/>
+  <rect x="324" y="134" width="32" height="26" rx="8" fill="#475569" stroke="#CBD5E1" stroke-width="1.8"/>
+  <!-- Upper clamshell lid -->
+  <rect x="72" y="12" width="256" height="104" rx="12" fill="url(#dsShell)" stroke="#94A3B8" stroke-width="2.2"/>
+  <!-- Top screen bezel and 4:3 display -->
+  <rect x="136" y="20" width="128" height="88" rx="6" fill="#0F172A" stroke="#64748B" stroke-width="1.5"/>
+  <rect x="144" y="24" width="112" height="80" rx="2" fill="url(#dsLcd)" stroke="#64748B" stroke-width="1.2"/>
+  <!-- Stereo speaker perforations on upper lid -->
+  <circle cx="102" cy="56" r="2" fill="#64748B"/>
+  <circle cx="110" cy="56" r="2" fill="#64748B"/>
+  <circle cx="118" cy="56" r="2" fill="#64748B"/>
+  <circle cx="102" cy="64" r="2" fill="#64748B"/>
+  <circle cx="110" cy="64" r="2" fill="#64748B"/>
+  <circle cx="118" cy="64" r="2" fill="#64748B"/>
+  <circle cx="282" cy="56" r="2" fill="#64748B"/>
+  <circle cx="290" cy="56" r="2" fill="#64748B"/>
+  <circle cx="298" cy="56" r="2" fill="#64748B"/>
+  <circle cx="282" cy="64" r="2" fill="#64748B"/>
+  <circle cx="290" cy="64" r="2" fill="#64748B"/>
+  <circle cx="298" cy="64" r="2" fill="#64748B"/>
+  <!-- Clamshell hinge barrel with Lid, Mic, and Screen-Swap controls -->
+  <rect x="70" y="114" width="260" height="18" rx="7" fill="#1E293B" stroke="#94A3B8" stroke-width="1.8"/>
+  <rect x="90" y="118" width="28" height="10" rx="5" fill="#475569" stroke="#CBD5E1" stroke-width="1.2"/>
+  <rect x="186" y="118" width="28" height="10" rx="5" fill="#334155" stroke="#94A3B8" stroke-width="1.2"/>
+  <circle cx="200" cy="123" r="2.2" fill="#CBD5E1"/>
+  <rect x="282" y="118" width="28" height="10" rx="5" fill="#475569" stroke="#CBD5E1" stroke-width="1.2"/>
+  <!-- Power LED on right hinge -->
+  <circle cx="318" cy="123" r="2.5" fill="#22C55E"/>
+  <!-- Lower deck -->
+  <rect x="72" y="132" width="256" height="116" rx="12" fill="url(#dsShell)" stroke="#94A3B8" stroke-width="2.2"/>
+  <!-- Bottom touchscreen bezel and 4:3 display -->
+  <rect x="136" y="140" width="128" height="92" rx="6" fill="#0F172A" stroke="#64748B" stroke-width="1.5"/>
+  <rect x="144" y="146" width="112" height="80" rx="2" fill="url(#dsLcd)" stroke="#94A3B8" stroke-width="1.2"/>
+  <!-- Left D-pad -->
+  <circle cx="106" cy="182" r="23" fill="#172030" stroke="#475569" stroke-width="1.3"/>
+  <path d="M100 160 H112 V176 H128 V188 H112 V204 H100 V188 H84 V176 H100 Z" fill="#475569" stroke="#CBD5E1" stroke-width="1.4"/>
+  <circle cx="106" cy="182" r="3.5" fill="#1E293B" stroke="#94A3B8" stroke-width="1"/>
+  <!-- Right X/Y/A/B diamond -->
+  <circle cx="294" cy="160" r="9.5" fill="#475569" stroke="#CBD5E1" stroke-width="1.5"/>
+  <circle cx="276" cy="178" r="9.5" fill="#475569" stroke="#CBD5E1" stroke-width="1.5"/>
+  <circle cx="312" cy="178" r="9.5" fill="#475569" stroke="#CBD5E1" stroke-width="1.5"/>
+  <circle cx="294" cy="196" r="9.5" fill="#475569" stroke="#CBD5E1" stroke-width="1.5"/>
+  <!-- Lower-right Start and Select buttons -->
+  <circle cx="278" cy="224" r="6.5" fill="#475569" stroke="#CBD5E1" stroke-width="1.3"/>
+  <circle cx="306" cy="224" r="6.5" fill="#475569" stroke="#CBD5E1" stroke-width="1.3"/>
+</svg>
