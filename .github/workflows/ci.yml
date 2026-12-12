@@ -17,6 +17,8 @@ jobs:
       attestations: write
     uses: emuforge/forge/.github/workflows/emulator-release.yml@main
     with:
+      linux_arm64: true
+      linux_musl: true
       macos: true
       macos_archs: arm64
       macos_moltenvk: true
