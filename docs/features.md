@@ -1,53 +1,52 @@
 # Features
 
-dsemu has the
-[base](https://github.com/emuforge/harness/blob/main/guides/commandments.md#the-base)
-that every emuforge core has, and emulates the Nintendo DS's hardware. **State** is
-*done*, *planned*, or *not for this console* with the reason.
+dsemu implements the
+[base](https://github.com/emuforge/harness/blob/main/guides/commandments.md#the-base) shared by
+emuforge emulators alongside Nintendo DS (NTR) hardware emulation. **State** is *done*,
+*started*, *planned*, or *not for this console* with the reason.
 
 ## The base
 
 | Feature | State |
 |---|---|
-| One binary with standard wrapping: standalone, `--core`, libretro, and WebAssembly (`dsemu-wasm`) | done (C API planned) |
-| A game from its file on the command line (`.nds`, `.zip`), and the base's options | done |
-| The menu overlay, from forge: pause, savestates, controls, settings, reset and quit | done |
-| Window and fullscreen, aspect ratio, integer scaling, VSync, frame rate on screen, screenshots | done |
-| Sound and volume (48 kHz stereo) | done |
-| Gamepads on every port, plugged in at any time, and the keyboard | done |
-| Standard button mapping, with every control able to be mapped again | done |
-| The console's own saves (EEPROM, Flash, FRAM) | done |
-| Ten savestate slots for each game, with pictures, and starting from a state | done |
-| Settings kept between runs, and changed while a game runs (screen layout including Hybrid Top/Bottom, per-game screen rotation `0°`/`90°`/`180°`/`270°` and swap screens, screen gap, render scale, FXAA, texture filtering, DS firmware language and favorite color, GPU, CPU backend) | done |
-| Rewind and fast forward, from forge | done |
-| 3D picture options (render scale 1x-8x, FXAA, nearest/bilinear/anisotropic 4x/16x) | done |
-| Widescreen | not for this console (fixed 256x192 dual LCDs) |
-| Rumble | planned |
-| Disc/disk drive speed | not for this console (solid-state cartridges) |
-| CPU execution backend choice (`--cpu`: Automatic, JIT, Interpreter) | done |
+| Standalone app, `--core`, libretro core, `forge-c` v0.2 library, and WebAssembly core | started: standalone, libretro + `forge-c` (`apps/dsemu-libretro`), and zero-import Wasm (`apps/dsemu-wasm`) are done; unified single-binary wrapping is planned |
+| Game loading from command line and file picker (`.nds`, `.zip`) without BIOS or firmware dumps | done |
+| Shared `forge-app` menu overlay: pause, savestates, controls, settings, reset, quit | done |
+| Window, fullscreen, aspect ratio, integer scaling, VSync, FPS display, screenshots | done |
+| Dual-screen layouts (Vertical, Horizontal, Hybrid Top/Bottom, Top/Bottom only), screen gap, per-game rotation (`0`/`90`/`180`/`270` deg) and swap screens | done |
+| Audio output and volume control (48 kHz stereo) | done |
+| Hot-plugged gamepads, keyboard, and layout/rotation-aware touchscreen pointer | done |
+| Standard button mapping, customizable in menu (including Blow Mic, Swap Screens, Lid close) | done |
+| Console saves (EEPROM, Flash, FRAM, IR passthrough) | done |
+| Ten savestate slots per game with thumbnails and `--state` boot | done |
+| Settings persisted between runs and applied live where hardware allows | done ([Using dsemu](using.md#settings)) |
+| Rewind and fast forward (via `forge-app`) | done |
+| 3D picture options (1x..8x render scale, FXAA, nearest/bilinear/anisotropic 4x/16x) | done |
+| CPU execution backend choice (`Automatic`, `JIT (Fast)`, `Interpreter (Exact)`) | done |
+| Widescreen and disc drive speed | not for this console: fixed 256x192 dual LCDs and solid-state cartridges |
+| Rumble (Slot-2 DS Rumble Pak) | planned |
 
 ## The console's hardware
 
 | Hardware | State |
 |---|---|
-| Standard Nintendo DS ROMs (`.nds`, `.zip`) | done |
-| ARM946E-S (67 MHz ARMv5TE + CP15 + ITCM/DTCM) and ARM7TDMI (33 MHz ARMv4T) | done |
-| Built-in FreeBIOS (BSD-2-Clause) and generated SPI firmware with direct boot | done |
-| Dual 2D engines (A and B), VRAM banking (banks A-I), display capture, and compositor | done |
-| 3D geometry engine, GXFIFO, matrix stack, lighting, software rasterizer, and Vulkan hardware renderer | done |
-| 16-channel SPU (PCM8, PCM16, IMA-ADPCM, PSG, Noise), sound capture, and hardware mixer | done |
-| Slot-1 retail cartridges: EEPROM (512 B, 8 KB, 64 KB, 128 KB), Flash (256 KB-1 MB), FRAM, IR | done |
+| Standard Nintendo DS (NTR) `.nds` ROMs (direct or inside `.zip`) | done |
+| ARM946E-S (67 MHz ARMv5TE + CP15 + ITCM/DTCM + PU) and ARM7TDMI (33 MHz ARMv4T) | done (safe interpreter + Cranelift JIT) |
+| Built-in FreeBIOS (BSD-2-Clause) and generated SPI firmware (configurable language and color) | done |
+| Dual 2D engines (A & B), VRAM banks A..I, display capture (`DISPCAPCNT`), `DISP_MMEM_FIFO` | done |
+| 3D geometry engine (GXFIFO, matrix stacks, lighting, clipping), software rasterizer, and Vulkan hardware renderer | done |
+| 16-channel SPU (PCM8, PCM16, IMA-ADPCM, PSG, Noise), 2 capture units, hardware mixer | done |
+| Slot-1 retail cartridges: KEY1/KEY2, EEPROM (512 B..128 KiB), Flash (256 KiB..1 MiB), FRAM, IR | done |
+| Real-time clock (Seiko S-35180A) with host local wall-clock seeding in standalone | done |
+| Controls: D-pad, A/B/X/Y, L/R, Start/Select, touchscreen stylus, lid close, Blow Mic noise | done |
+| Live host microphone audio capture | planned |
 | Slot-1 NAND-save cartridges | planned |
-| Controls: D-pad, A/B/X/Y, L/R, Start/Select, touchscreen stylus, lid close, Blow Mic noise, quick Swap Screens | done |
-| Real-time clock (RTC) with host local wall-clock seeding in standalone | done |
-| Microphone input | Blow Mic (deterministic noise) done; real host mic planned |
-| Slot-2 GBA cartridge bay | planned |
-| Local wireless / Nintendo Wi-Fi Connection | non-network register/timer stub done |
+| Slot-2 GBA cartridge bay (GBA ROM, Rumble Pak, Memory Expansion Pak) | planned |
+| Local wireless / Nintendo Wi-Fi Connection | started: non-network register/power/8 us timer stub done; networking planned |
 | Nintendo DSi (TWL) extensions | planned |
 
 ## Extras
 
-Everything else is an
-[extra](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras):
-an optional crate that plugs in. There are none yet. Non-hardware audio interpolation
-modes from melonDS are intentionally excluded from the core.
+[Extras](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras) are optional
+crates outside `crates/` that plug in at the app layer. None are bundled yet; non-hardware SPU
+interpolation modes from melonDS are intentionally excluded from `dsemu-core`.

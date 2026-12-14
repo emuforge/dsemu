@@ -1,68 +1,60 @@
 # Status
 
-What works today, and what does not. [Roadmap](../ROADMAP.md) says what comes next. What games do
-on dsemu belongs in its compatibility database on emuforge.org, and never here.
+What is implemented today and what is not. [Roadmap](../ROADMAP.md) describes upcoming work. What
+individual games do belongs in the
+[compatibility database](https://emuforge.org/emulators/dsemu/compatibility/), never here.
 
 ## The console
 
-| Subsystem | State | Notes |
+| Subsystem | Crate / Module | State |
 |---|---|---|
-| CPUs (ARM946E-S + ARM7TDMI) | working | Cycle-exact interpreter in `dsemu-core` (`#![forbid(unsafe_code)]`) plus optional `dsemu-jit` Cranelift block recompiler (`--cpu automatic`, `jit`, `interpreter`) with 16 KB FastMem LUTs, tail-call L1 chaining, and idle-loop skipping |
-| Memory, Bus, IPC, Timers, DMA | working | Dual-CPU scheduler, waitstate tables, Main RAM DMA burst timings, IPC FIFOs |
-| Built-in BIOS & SPI Firmware | working | Pure-Rust FreeBIOS generator (BSD-2-Clause, byte-identical to melonDS) + generated `dsemu` SPI firmware with configurable language/profile (`FirmwareProfile`) + direct boot |
-| Slot-1 Cartridges & Saves | working | Retail ROM (KEY1/KEY2), EEPROM (512 B, 8 KB, 64 KB, 128 KB), Flash (256 KB-1 MB), IR wrapper; NAND saves not implemented |
-| 2D Graphics (Engines A & B) | working | Software `GPU2D`, VRAM banks A-I with coherent flat mirrors, RGB18 palette and OAM sprite caches, display capture, blending, windows, mosaic |
-| 3D Graphics (Geometry + Rasterizer) | working | Full `GPU3D` geometry engine, GXFIFO, matrix stack, lighting, clipping, `SoftRenderer3d` (CPU standard), and `dsemu-vulkan` uber-shader Vulkan renderer (1x-8x, FXAA, bilinear/anisotropic 4x/16x, hi-res `DISPCAPCNT` dual-screen 3D) |
-| Audio (16-channel SPU) | working | PCM8, PCM16, IMA-ADPCM, PSG, Noise, 2 capture units, deterministic 48 kHz resampler |
-| Input (Buttons + Touchscreen + Lid + Mic) | working | Full DS buttons, configurable lid switch (unbound by default), bindable Blow Mic (deterministic white noise on TSC channel `0x60`), bindable Swap Screens toggle, pointer-mapped bottom touchscreen across layouts and rotations |
-| Savestates | working | Deterministic versioned `forge-state` snapshots verified with `dsemu-lab steady` |
+| CPUs (ARM946E-S + ARM7TDMI) | `crates/dsemu-core/src/arm/`, `crates/dsemu-jit` | Implemented: cycle-timed safe-Rust interpreters (`ARMv5TE` + CP15 + 32 KiB ITCM / 16 KiB DTCM + PU on ARM9; `ARMv4T` on ARM7) plus optional Cranelift block recompiler (`dsemu-jit`) with 16 KiB FastMem LUTs, tail-call L1 chaining, and idle-loop skipping |
+| Memory, Bus, Scheduler, Timers, DMA, IPC, Math | `crates/dsemu-core/src/bus.rs`, `scheduler.rs`, `timers.rs`, `dma.rs`, `ipc.rs`, `math.rs` | Implemented: 4 MiB Main RAM, 32 KiB Shared WRAM, 64 KiB ARM7 WRAM, 12-slot 33.51 MHz dual-CPU scheduler, waitstate tables, Main RAM DMA burst timings, 8 DMA channels, 8 timers, IPCSYNC/IPCFIFO, hardware divider & sqrt |
+| Built-in FreeBIOS & SPI Firmware | `crates/dsemu-core/src/bios.rs`, `spi.rs`, `rtc.rs` | Implemented: pure-Rust ARM32 assembler emitting BSD-2-Clause FreeBIOS (4 KiB ARM9, 16 KiB ARM7, byte-identical to melonDS), generated 128 KiB SPI firmware with configurable language and favorite color, PowerMan, TSC touchscreen/Blow Mic, S-35180A RTC |
+| Slot-1 Cartridges & Saves | `crates/dsemu-core/src/cart/` | Implemented: dual-CPU Slot-1 bus, KEY1/KEY2 encryption, direct boot secure-area decryption, ROM save-type table, EEPROM (512 B / 8 / 64 / 128 KiB), Flash (256 / 512 KiB / 1 MiB), FRAM, IR passthrough; NAND saves not implemented |
+| 2D Graphics & VRAM | `crates/dsemu-core/src/gpu/gpu2d.rs`, `vram.rs` | Implemented: Engines A & B (modes 0..7), VRAM banks A..I with 512-byte dirty-tracked flat mirrors, extended palettes, sprites, windows, blending, mosaic, `DISPCAPCNT` display capture, `DISP_MMEM_FIFO` |
+| 3D Graphics (Geometry, Software, Vulkan) | `crates/dsemu-core/src/gpu/gpu3d*.rs`, `crates/dsemu-vulkan` | Implemented: GXFIFO, matrix stacks, lighting, clipping, `SoftRenderer3d` (CPU exact reference), and `dsemu-vulkan` uber-shader Vulkan 3D renderer & layered 2D/3D compositor (1x..8x, FXAA, nearest/bilinear/anisotropic 4x/16x, hi-res `DISPCAPCNT`, MoltenVK on macOS/iOS, automatic CPU fallback) |
+| Audio (16-channel SPU) | `crates/dsemu-core/src/spu.rs` | Implemented: 16 channels (PCM8, PCM16, IMA-ADPCM, PSG ch 8..13, LFSR noise ch 14..15), 2 sound capture units, hardware mixer, deterministic 48 kHz stereo resampler |
+| Savestates | `crates/dsemu-core/src/state.rs` | Implemented: 15 versioned `forge-state` sections (`ARM9`..`GX3D`) with pipeline materialization and post-load cache reconstruction |
 
-## The app and tools
+## The apps
 
-- `apps/dsemu`: standalone `forge-app` desktop frontend with GPU-first Vulkan rendering (automatic
-  GPU selection with zero-copy Vulkan-to-OpenGL sharing and CPU software fallback), automatic
-  CPU selection (Cranelift JIT on native hosts with interpreter fallback on WebAssembly), Vertical,
-  Horizontal, Hybrid Top, Hybrid Bottom, and single-screen layouts, per-game screen rotation
-  (`0°`/`90° CW`/`180°`/`270° CW`) and screen swap (menu toggle + bindable hotkey), configurable
-  screen gap, 1x-8x render scale, FXAA, nearest/bilinear/anisotropic texture filtering, rotated and
-  scaled multi-rect touchscreen mapping, bindable Blow Mic noise input, host local wall-clock RTC
-  seeding, DS firmware system language and favorite color settings, savestates, battery save
-  persistence, controls menu, and Linux desktop metadata (`packaging/linux/`).
-- `apps/dsemu-libretro`: libretro core via `forge-libretro`, verified with `forge-libretro-check`.
-- `apps/dsemu-wasm`: WebAssembly core via `forge-wasm` (`wasm32-unknown-unknown`, zero-import ABI,
-  automatic interpreter fallback).
-- `apps/dsemu-dev`: headless developer CLI (`run` for lockstep state/framebuffer hashes and PPM
-  dumps, `bench`, `vk-bench`, `vk-compare`, `jit-compare`, `jit-bench`, and `state-bench`).
-- `apps/dsemu-lab`: `forge-sweep` compatibility and determinism lab using lowercase SHA-1 of the
-  complete `.nds` ROM file (`identify`, `steady`, `sweep`).
-
-## Verification
-
-- Verified frame-by-frame against the pinned headless melonDS reference build (`068ef39`,
-  interpreter + single-threaded `SoftRenderer`, deterministic RTC `2000-01-01 00:00:00`) for
-  cycle-exact CPU timestamps, 4 MB Main RAM hashes, and top/bottom framebuffers.
-- Every optimization pass is checked for 100% bit-exact parity across 600-frame runs, plus
-  determinism and savestate round-trip verification via `dsemu-lab steady` and
-  `forge-libretro-check`.
+| App | Crate | State |
+|---|---|---|
+| Standalone app | `apps/dsemu` | Implemented on `forge-app`: Linux (x86-64/arm64, glibc/musl), macOS (arm64 with bundled MoltenVK), iOS (arm64 with bundled MoltenVK), Windows (x86-64), Android (arm64); GPU-first Vulkan + JIT with automatic fallbacks, 6 layouts, per-game rotation & swap, 10 savestate slots, rewind/fast-forward, host RTC seeding |
+| Libretro and `forge-c` core | `apps/dsemu-libretro` | Implemented on `forge-libretro` and `forge-c` v0.2: exports both `retro_*` and `emuforge_*` with Nintendo DS controller SVG/layout assets and ROM header identification |
+| WebAssembly core | `apps/dsemu-wasm` | Implemented on `forge-wasm`: zero-import `wasm32-unknown-unknown` core running the safe-Rust interpreter and software renderer |
+| Developer CLI | `apps/dsemu-dev` | Implemented: `run`, `bench`, `vk-bench`, `vk-compare`, `jit-compare`, `jit-bench`, and `state-bench` |
+| Compatibility lab | `apps/dsemu-lab` | Implemented on `forge-sweep`: `identify`, `steady`, and `sweep` using lowercase SHA-1 of complete `.nds` files |
 
 ## Commandments not kept yet
 
-[What every core has to have](https://github.com/emuforge/harness/blob/main/guides/commandments.md),
-and what is missing here. Take a row out when a test shows that it is kept.
+Against [emuforge's ten commandments](https://github.com/emuforge/harness/blob/main/guides/commandments.md):
 
 | | Missing |
 |---|---|
-| 3 (wrapping) | C API (`forge-c`) not built yet |
-| 6 (compatibility database) | Library sweep and publication to `dsemu-compatibility` not run yet |
-| 9 (releases) | Waiting on first Nightly CI release run after push to `main` |
+| 1. The interface | `dsemu-core` exposes its own Rust API; `apps/dsemu` and `apps/dsemu-libretro` bridge it to `forge-app`, `forge-libretro`, and `forge-c` |
+| 2. One binary | Standalone binaries and `apps/dsemu-libretro` dynamic libraries are packaged separately |
+| 3. Steps aside | Standalone app and separate libretro/`forge-c` libraries exist while unified single-binary mode switching is in forge's roadmap |
+| 5. The base and settings | Settings are declared in `apps/dsemu/src/lib.rs` rather than queried directly from `dsemu-core` |
+| 8. A standard build and speed | No automated speed benchmark gate in CI yet |
+| 9. Tested in every mode | CI has no commercial ROMs or Vulkan GPUs, so Vulkan rendering, JIT parity, and full library sweeps run locally |
 
 ## Known gaps and guesses
 
-- No real Nintendo DS hardware with a flashcart or debug interface is available to the developer;
-  verification rests on lockstep comparison against the pinned melonDS build, unit tests, and
-  GBATEK documentation.
-- Microphone input supports a bindable Blow Mic deterministic white noise button; real host audio
-  capture is not implemented.
-- Wi-Fi (`0x04800000..0x04810000`) implements non-network register/power-state and 8 us timer
-  behavior for boot parity; wireless networking is not implemented.
-- DSi (TWL) extensions, Slot-2 GBA cartridges, and Slot-1 NAND-save cartridges are not implemented.
+- **Hardware verification:** No real Nintendo DS hardware with a flashcart or debug interface is
+  available to the maintainers; verification rests on lockstep comparison against the pinned
+  melonDS build (`068ef39`), unit tests, and GBATEK documentation.
+- **Intel macOS:** macOS releases target Apple silicon (`arm64`) only; `x86_64` macOS is not
+  built.
+- **Microphone:** Supports a bindable Blow Mic deterministic white-noise button (`TSC` channel
+  `0x60`); live host microphone audio capture is not implemented yet.
+- **Wireless / Wi-Fi:** `0x0480_0000..0x0481_0000` implements non-network register/power-state
+  and 8 us timer behavior for boot parity; local multiplayer Wi-Fi and WFC networking are not
+  implemented.
+- **Unimplemented hardware:** Nintendo DSi (TWL) extensions, Slot-2 GBA cartridge bay (GBA ROM,
+  Rumble Pak, Memory Expansion Pak), Slot-1 NAND-save cartridges, gamepad-driven virtual stylus,
+  and dual OS windows.
+- **Savestate rollback on partial load error:** `Nds::load_state` validates framing via
+  `forge_state::check` before loading, though a mid-stream field error leaves `self` partially
+  mutated unless wrapped by the caller.

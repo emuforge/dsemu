@@ -1,69 +1,80 @@
 # Development
 
-You need the Rust toolchain that `rust-toolchain.toml` names.
+Building, testing, running headless verification and benchmarks, and producing local release
+packages for dsemu.
 
-```sh
-cargo build --release
-cargo test --workspace
-tools/check.sh          # everything CI runs; before every push
-tools/check.sh clippy   # only one of its parts: format, clippy, tests, licenses or markdown
-```
+## Prerequisites and checks
 
-`tools/check.sh` also needs two tools:
+Install the Rust toolchain pinned by `rust-toolchain.toml` (MSRV 1.90, Rust 2024 edition), plus:
 
 ```sh
 cargo install --locked cargo-deny
 cargo install --locked --git https://github.com/emuforge/forge forge-docs
 ```
 
-## Playing (`dsemu`)
+On Linux, the standalone app requires ALSA and udev development headers (`libasound2-dev` and
+`libudev-dev` on Debian/Ubuntu) and a Vulkan 1.1+ driver at run time for `dsemu-vulkan`
+(automatic software fallback works without a GPU). On macOS, Xcode Command Line Tools and
+Homebrew `molten-vk` support native Apple silicon builds.
+
+```sh
+cargo build --release
+cargo test --workspace
+tools/check.sh          # full CI suite (run before every push)
+tools/check.sh clippy   # single check: format, clippy, tests, licenses, or markdown
+```
+
+## Workspace layout
+
+- `crates/dsemu-core`: `#![forbid(unsafe_code)]` Nintendo DS (NTR) console core.
+- `crates/dsemu-jit`: optional Cranelift ARM9/ARM7 block recompiler (`unsafe` isolated to
+  `runtime.rs`).
+- `crates/dsemu-vulkan`: optional Vulkan 3D renderer and layered 2D/3D compositor (`unsafe`
+  isolated to `vulkan.rs` and `share.rs`).
+- `apps/dsemu`, `apps/dsemu-libretro` (libretro + `forge-c` v0.2), `apps/dsemu-wasm`,
+  `apps/dsemu-dev`, and `apps/dsemu-lab`.
+
+## Running the standalone app, libretro, and WebAssembly
 
 ```sh
 cargo build --release -p dsemu
 target/release/dsemu path/to/game.nds        # or a .zip containing an .nds file
 ```
 
-- **Default keys:** arrows or W/A/S/D (D-pad), X (A), Z (B), S/E (X), A/Q (Y), 1 (L), 2 (R),
-  Enter (Start), Backspace (Select).
-- **Touchscreen:** click and drag on the bottom screen with the mouse.
-- **Menu (`F1` / `Escape`):** offers **Screen layout** (`Vertical`, `Horizontal`, `Hybrid Top`,
-  `Hybrid Bottom`, `Top only`, `Bottom only`), **Screen gap** (`None`, `Small (8 px)`,
-  `Medium (24 px)`, `Large (48 px)`), **Render scale** (`1x` to `8x`), **Anti-aliasing** (`Off`,
-  `FXAA`), **Texture filtering** (`Nearest`, `Bilinear`, `Anisotropic 4x`, `Anisotropic 16x`),
-  **GPU** (`Automatic`, `Software`, or a detected Vulkan device), and **CPU** (`Automatic`,
-  `JIT (Fast)`, `Interpreter (Exact)`), plus controls, 10 savestate slots, and reset.
-- **Libretro core:** `cargo build --release -p dsemu-libretro` builds
-  `target/release/libdsemu_libretro.so`, verifiable with `forge-libretro-check`.
+- **Libretro and `forge-c` library:**
+  ```sh
+  cargo build --release -p dsemu-libretro
+  forge-libretro-check target/release/libdsemu_libretro.so path/to/game.nds
+  ```
+- **WebAssembly core:**
+  ```sh
+  rustup target add wasm32-unknown-unknown
+  ../forge/release/build-wasm.sh .
+  ```
+- **Android APK:** requires Android SDK/NDK, `aarch64-linux-android`, and `cargo-ndk`:
+  ```sh
+  ../forge/tools/android-apk.sh dsemu org.emuforge.dsemu dsemu target/android/dsemu.apk
+  ```
 
-## Without a window (`dsemu-dev`)
+## Developer CLI (`dsemu-dev`)
 
-`apps/dsemu-dev` provides fast headless runs for lockstep verification and benchmarking:
+`apps/dsemu-dev` runs headlessly for lockstep comparison, Vulkan/JIT parity checks, and
+benchmarking (pass `-` as the ROM path to stream `.nds` bytes from stdin):
 
-```sh
-cargo build --release -p dsemu-dev
+| Command | Usage and purpose |
+|---|---|
+| `run` | `dsemu-dev run <rom\|-> <frames> [dump_regs_frame] [ppm_prefix]`: prints per-frame ARM9/ARM7 PC, timestamps, Main RAM hash, top/bottom framebuffer hashes, audio sample count, and optional PPM dumps |
+| `bench` | `dsemu-dev bench <rom\|-> <frames>`: benchmarks CPU software 3D + interpreter frame rate |
+| `vk-bench` | `dsemu-dev vk-bench <rom\|-> <frames> [scale] [layout] [filter]`: benchmarks `dsemu-vulkan` rendering |
+| `vk-compare` | `dsemu-dev vk-compare <rom\|-> <frames>`: compares Vulkan 1x output against `SoftRenderer3d` |
+| `jit-compare` | `dsemu-dev jit-compare <rom\|-> <frames>`: verifies `dsemu-jit` parity against the exact interpreter |
+| `jit-bench` | `dsemu-dev jit-bench <rom\|-> <frames>`: benchmarks `dsemu-jit` vs interpreter |
+| `state-bench` | `dsemu-dev state-bench <rom\|-> <frames> <state_file> [vk\|soft] [jit\|interp] [hold-a\|none]`: benchmarks active gameplay starting from a `.state` file (supports `EMUFORG` app-wrapped or raw core states) |
 
-# Run 300 frames, print per-frame CPU/RAM/framebuffer hashes, and dump final PPMs:
-target/release/dsemu-dev run path/to/game.nds 300 -1 /tmp/shot
+## Compatibility lab (`dsemu-lab`)
 
-# Or stream an .nds image from stdin (e.g. directly from a .zip without extracting to disk):
-unzip -p path/to/game.zip | target/release/dsemu-dev run - 300
-
-# Benchmark 600 frames (software 3D + interpreter):
-unzip -p path/to/game.zip | target/release/dsemu-dev bench - 600
-
-# Compare Vulkan 1x output against software 3D or JIT output against interpreter:
-unzip -p path/to/game.zip | target/release/dsemu-dev vk-compare - 300
-unzip -p path/to/game.zip | target/release/dsemu-dev jit-compare - 300
-
-# Benchmark active gameplay from a savestate (vk|soft, jit|interp, hold-a|none):
-unzip -p path/to/game.zip | target/release/dsemu-dev state-bench - 2400 path/to/slot0.state vk jit hold-a
-```
-
-## The lab (`dsemu-lab`)
-
-`apps/dsemu-lab` runs unattended compatibility and determinism checks via `forge-sweep`.
-Titles in `apps/dsemu-lab/games.tsv` are identified by the lowercase SHA-1 of their complete
-`.nds` ROM file:
+`apps/dsemu-lab` runs unattended sweeps and determinism checks via `forge-sweep`. Titles in
+`apps/dsemu-lab/games.tsv` are keyed by lowercase SHA-1 of the complete `.nds` file:
 
 ```sh
 cargo build --release -p dsemu-lab
@@ -72,8 +83,11 @@ target/release/dsemu-lab steady path/to/game.zip
 target/release/dsemu-lab sweep path/to/games/ --out /tmp/dsemu-sweep
 ```
 
-## This documentation
+## Documentation and local release builds
 
-It is the Markdown in `docs/`, and emuforge.org makes the pages. The harness says
-[how it is written](https://github.com/emuforge/harness/blob/main/guides/documentation.md), and
-`forge-docs check .` (part of `tools/check.sh`) validates every page and link.
+Documentation lives in `docs/` as plain Markdown (no HTML, no em dashes, relative links within
+`docs/`). Validate with `forge-docs check .`. Build Rustdoc locally with
+`cargo doc --workspace --no-deps`.
+
+For container and native release builds matching CI (including MoltenVK on macOS and iOS), see
+[Releasing](releasing.md#local-release-builds).

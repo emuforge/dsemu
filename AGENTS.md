@@ -16,7 +16,10 @@ how it is tested with
 work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 
 - `docs/status.md` says what works, `docs/features.md` which features there are,
-  and `ROADMAP.md` what comes next. Keep them true.
+  and `ROADMAP.md` what comes next. Keep all of `docs/` in sync with code
+  changes in the same piece of work (no HTML, no em dashes, no per-game
+  compatibility counts, verified with `forge-docs check .`), and update
+  `docs/releases.md` on `main` before cutting any version tag.
 - `ATTRIBUTION.md` names what this derives from. Nothing is ported before its
   license was checked and it is there. The base is source code and a test, and
   its project is not contacted.
