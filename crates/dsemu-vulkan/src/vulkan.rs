@@ -146,25 +146,40 @@ fn shared_instance() -> Result<Arc<VkInstance>, Error> {
 }
 
 fn load_entry_uncached() -> Result<ash::Entry, Error> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         let mut paths = Vec::new();
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(contents) = exe.parent().and_then(std::path::Path::parent)
+        #[cfg(target_os = "macos")]
         {
-            paths.push(contents.join("Frameworks/libMoltenVK.dylib"));
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(contents) = exe.parent().and_then(std::path::Path::parent)
+            {
+                paths.push(contents.join("Frameworks/libMoltenVK.dylib"));
+            }
+            paths.extend(
+                [
+                    "libvulkan.1.dylib",
+                    "libvulkan.dylib",
+                    "/opt/homebrew/lib/libvulkan.1.dylib",
+                    "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
+                    "/usr/local/lib/libvulkan.1.dylib",
+                    "/usr/local/lib/libMoltenVK.dylib",
+                ]
+                .map(std::path::PathBuf::from),
+            );
         }
-        paths.extend(
-            [
-                "libvulkan.1.dylib",
-                "libvulkan.dylib",
-                "/opt/homebrew/lib/libvulkan.1.dylib",
-                "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
-                "/usr/local/lib/libvulkan.1.dylib",
-                "/usr/local/lib/libMoltenVK.dylib",
-            ]
-            .map(std::path::PathBuf::from),
-        );
+        #[cfg(target_os = "ios")]
+        {
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                paths.push(dir.join("Frameworks/MoltenVK.framework/MoltenVK"));
+                paths.push(dir.join("Frameworks/libMoltenVK.dylib"));
+            }
+            paths.extend(
+                ["MoltenVK.framework/MoltenVK", "libMoltenVK.dylib"].map(std::path::PathBuf::from),
+            );
+        }
         let mut last = None;
         for path in paths {
             if path.is_absolute() && !path.exists() {
@@ -181,7 +196,7 @@ fn load_entry_uncached() -> Result<ash::Entry, Error> {
             None => "no Vulkan loader or MoltenVK found".into(),
         }))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
         // SAFETY: Loads the system Vulkan loader; kept alive by `VULKAN_INSTANCE`.
         unsafe { ash::Entry::load() }.map_err(|e| msg_err(format!("no Vulkan loader: {e}")))
