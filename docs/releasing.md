@@ -43,7 +43,7 @@ Published files (with `<prefix>` = `dsemu-<commit>` on `main` or `dsemu` on a st
 Every published artifact carries a GitHub build provenance attestation:
 
 ```sh
-gh attestation verify <file> --repo emuforge/dsemu
+gh attestation verify <file> --repo emuforge/dsemu --signer-repo emuforge/forge
 ```
 
 `dsemu --version` prints the commit or release version a binary was built from.
