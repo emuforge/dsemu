@@ -26,7 +26,7 @@ use dsemu_core::gpu::{SCREEN_PIXELS, ScreenLayout, ScreenRotation};
 
 use crate::geometry::PackedFrame3d;
 #[cfg(unix)]
-pub use crate::share::{ExportedBuffer, SharedFrame};
+pub use crate::share::{DmabufFrame, ExportedBuffer, SharedFrame};
 use crate::vulkan::{PresentParams, VkContext};
 
 /// Error returned by Vulkan initialization or rendering operations.
@@ -142,6 +142,8 @@ pub struct VulkanRenderer {
     // Declared before `ctx` so shared buffers/semaphores drop before `VkContext` tears down.
     #[cfg(unix)]
     sharing: share::SharingRing,
+    #[cfg(unix)]
+    dmabuf: share::DmabufTarget,
     ctx: VkContext,
     config: VulkanConfig,
     packed: PackedFrame3d,
@@ -164,10 +166,14 @@ impl VulkanRenderer {
         let ctx = VkContext::new(preferred_device, scale)?;
         #[cfg(unix)]
         let sharing = share::SharingRing::new(std::sync::Arc::clone(&ctx.dev));
+        #[cfg(unix)]
+        let dmabuf = share::DmabufTarget::new(std::sync::Arc::clone(&ctx.dev));
         Ok(Self {
             ctx,
             #[cfg(unix)]
             sharing,
+            #[cfg(unix)]
+            dmabuf,
             config: VulkanConfig { render_scale: scale, ..config },
             packed: PackedFrame3d::new(),
             captures: [CachedCapture::default(); 4],
@@ -187,6 +193,13 @@ impl VulkanRenderer {
     #[must_use]
     pub fn supports_sharing(&self) -> bool {
         self.ctx.dev.can_share()
+    }
+
+    /// Returns true if this Vulkan device can export linear Linux DMA-BUF frames.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn supports_dmabuf(&self) -> bool {
+        self.ctx.dev.can_export_dmabuf()
     }
 
     /// Returns the current [`VulkanConfig`].
@@ -295,6 +308,34 @@ impl VulkanRenderer {
     pub fn stop_sharing(&mut self) {
         let _ = self.ctx.wait_all();
         self.sharing.clear();
+    }
+
+    /// Renders the final composited layout with `rotation` and `swap_screens` directly into a
+    /// linear 256-byte-stride Linux DMA-BUF for zero-copy hardware encoding.
+    #[cfg(unix)]
+    pub fn present_dmabuf_transformed(
+        &mut self,
+        layout: ScreenLayout,
+        gap: u32,
+        rotation: ScreenRotation,
+        swap_screens: bool,
+    ) -> Result<DmabufFrame, Error> {
+        let (out_w, out_h) = self.output_dimensions_transformed(layout, gap, rotation);
+        let stride_pixels = out_w.next_multiple_of(64);
+        let stride = stride_pixels * 4;
+        let needed_bytes = u64::from(stride) * u64::from(out_h);
+        let _ = self.ctx.wait_all();
+        let (target_buf, fd) = self.dmabuf.ensure_buffer(needed_bytes)?;
+        let params = PresentParams { layout, gap, rotation, swap_screens, fxaa: self.config.fxaa };
+        let size = self.ctx.present_to_dmabuf(params, target_buf, stride_pixels)?;
+        Ok(DmabufFrame { fd, size, offset: 0, stride })
+    }
+
+    /// Waits for GPU idle and releases the exported DMA-BUF target.
+    #[cfg(unix)]
+    pub fn stop_dmabuf(&mut self) {
+        let _ = self.ctx.wait_all();
+        self.dmabuf.clear();
     }
 
     fn valid_capture_mask(&mut self, vram: &Vram) -> u32 {
@@ -626,6 +667,16 @@ mod tests {
             assert_eq!(shared.new_buffers.len(), 3);
             assert_eq!(shared.size, (1024, 576));
             vk.stop_sharing();
+        }
+        #[cfg(unix)]
+        if vk.supports_dmabuf() {
+            let dmabuf = vk
+                .present_dmabuf_transformed(ScreenLayout::HybridTop, 0, ScreenRotation::Deg0, false)
+                .expect("present_dmabuf_transformed should export linear DMA-BUF");
+            assert!(dmabuf.fd >= 0);
+            assert_eq!(dmabuf.size, (1024, 576));
+            assert_eq!(dmabuf.stride % 256, 0);
+            vk.stop_dmabuf();
         }
     }
 

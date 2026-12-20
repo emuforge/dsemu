@@ -25,6 +25,7 @@ emuforge emulators alongside Nintendo DS (NTR) hardware emulation. **State** is 
 | CPU execution backend choice (`Automatic`, `JIT (Fast)`, `Interpreter (Exact)`) | done |
 | Widescreen and disc drive speed | not for this console: fixed 256x192 dual LCDs and solid-state cartridges |
 | Rumble (Slot-2 DS Rumble Pak) | planned |
+| Streaming from a server | done: `dsemu-vulkan` hands a streaming host (`emuserver-session`) each frame as a Linux dmabuf (`forge-c` 0.4 `show_dmabuf`), which it encodes without reading pixels back |
 
 ## The console's hardware
 

@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 #[cfg(unix)]
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 #[cfg(unix)]
 use std::sync::Arc;
 
@@ -49,6 +49,157 @@ pub struct SharedFrame {
     pub offset: u64,
     /// Row stride in bytes (`width * 4`).
     pub stride: u32,
+}
+
+/// A linear RGBA8 picture exported as a Linux DRM PRIME DMA-BUF (`DRM_FORMAT_ABGR8888`,
+/// `DRM_FORMAT_MOD_LINEAR`) for zero-copy hardware encoding.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmabufFrame {
+    /// Borrowed Linux DMA-BUF file descriptor owned by the renderer until resized or dropped.
+    pub fd: RawFd,
+    /// Dimensions `(width, height)` in pixels.
+    pub size: (u32, u32),
+    /// Byte offset of row 0 in the DMA-BUF (always `0`).
+    pub offset: u64,
+    /// Row stride in bytes (4 bytes per pixel, aligned to 256 bytes).
+    pub stride: u32,
+}
+
+#[cfg(unix)]
+struct DmabufSlot {
+    dev: Arc<VkDeviceInner>,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    fd: OwnedFd,
+    capacity: u64,
+}
+
+#[cfg(unix)]
+impl Drop for DmabufSlot {
+    fn drop(&mut self) {
+        // SAFETY: Caller waits for GPU idle before dropping or replacing the DMA-BUF slot.
+        unsafe {
+            self.dev.device.destroy_buffer(self.buffer, None);
+            self.dev.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Persistent linear DMA-BUF output target for zero-copy headless streaming.
+#[cfg(unix)]
+pub(crate) struct DmabufTarget {
+    dev: Arc<VkDeviceInner>,
+    slot: Option<DmabufSlot>,
+}
+
+#[cfg(unix)]
+impl DmabufTarget {
+    pub(crate) fn new(dev: Arc<VkDeviceInner>) -> Self {
+        Self { dev, slot: None }
+    }
+
+    pub(crate) fn ensure_buffer(
+        &mut self,
+        needed_bytes: u64,
+    ) -> Result<(vk::Buffer, RawFd), Error> {
+        if let Some(slot) = &self.slot
+            && slot.capacity >= needed_bytes
+        {
+            return Ok((slot.buffer, slot.fd.as_raw_fd()));
+        }
+        self.slot = None;
+        let alloc_cap = needed_bytes.max(1024 * 576 * 4);
+        let slot = create_dmabuf_slot(&self.dev, alloc_cap)?;
+        let pair = (slot.buffer, slot.fd.as_raw_fd());
+        self.slot = Some(slot);
+        Ok(pair)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.slot = None;
+    }
+}
+
+#[cfg(unix)]
+fn create_dmabuf_slot(dev: &Arc<VkDeviceInner>, size: u64) -> Result<DmabufSlot, Error> {
+    if !dev.can_export_dmabuf() {
+        return Err(Error {
+            device_lost: false,
+            message: "VK_EXT_external_memory_dma_buf not supported on this device".into(),
+        });
+    }
+    let ext_mem = dev.external_memory_fd.as_ref().ok_or_else(|| Error {
+        device_lost: false,
+        message: "VK_KHR_external_memory_fd not supported on this device".into(),
+    })?;
+    let handle_type = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    let mut ext_buf_info = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
+    let buf_info = vk::BufferCreateInfo::default()
+        .push_next(&mut ext_buf_info)
+        .size(size)
+        .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    // SAFETY: Valid device and create info.
+    let buffer = unsafe { dev.device.create_buffer(&buf_info, None) }.map_err(|e| Error {
+        device_lost: e == vk::Result::ERROR_DEVICE_LOST,
+        message: format!("vkCreateBuffer(dmabuf): {e:?}"),
+    })?;
+
+    // SAFETY: Valid buffer.
+    let reqs = unsafe { dev.device.get_buffer_memory_requirements(buffer) };
+    let mem_type = dev
+        .find_memory_type(reqs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        .or_else(|_| {
+            dev.find_memory_type(reqs.memory_type_bits, vk::MemoryPropertyFlags::empty())
+        })?;
+
+    let mut export_alloc = vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
+    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .push_next(&mut export_alloc)
+        .push_next(&mut dedicated_info)
+        .allocation_size(reqs.size)
+        .memory_type_index(mem_type);
+
+    // SAFETY: Valid allocation info; dedicated allocation matches `buffer`.
+    let memory = unsafe { dev.device.allocate_memory(&alloc_info, None) }.map_err(|e| {
+        // SAFETY: `buffer` was just created and has not been bound or used.
+        unsafe { dev.device.destroy_buffer(buffer, None) };
+        Error {
+            device_lost: e == vk::Result::ERROR_DEVICE_LOST,
+            message: format!("vkAllocateMemory(dmabuf): {e:?}"),
+        }
+    })?;
+    // SAFETY: Offset 0 matches `reqs`.
+    unsafe { dev.device.bind_buffer_memory(buffer, memory, 0) }.map_err(|e| {
+        // SAFETY: Clean up newly created unused buffer and memory on bind error.
+        unsafe {
+            dev.device.destroy_buffer(buffer, None);
+            dev.device.free_memory(memory, None);
+        }
+        Error {
+            device_lost: e == vk::Result::ERROR_DEVICE_LOST,
+            message: format!("vkBindBufferMemory(dmabuf): {e:?}"),
+        }
+    })?;
+
+    let get_fd = vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(handle_type);
+    // SAFETY: `memory` was allocated with `DMA_BUF_EXT` export enabled.
+    let raw_fd = unsafe { ext_mem.get_memory_fd(&get_fd) }.map_err(|e| {
+        // SAFETY: Clean up newly created unused buffer and memory on export error.
+        unsafe {
+            dev.device.destroy_buffer(buffer, None);
+            dev.device.free_memory(memory, None);
+        }
+        Error {
+            device_lost: e == vk::Result::ERROR_DEVICE_LOST,
+            message: format!("vkGetMemoryFdKHR(dmabuf): {e:?}"),
+        }
+    })?;
+    // SAFETY: Vulkan returns a fresh owned file descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    Ok(DmabufSlot { dev: Arc::clone(dev), buffer, memory, fd, capacity: size })
 }
 
 #[cfg(unix)]

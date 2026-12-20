@@ -361,6 +361,8 @@ pub(crate) struct VkDeviceInner {
     pub external_memory_fd: Option<ash::khr::external_memory_fd::Device>,
     #[cfg(unix)]
     pub external_semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
+    #[cfg(unix)]
+    pub can_dmabuf: bool,
 }
 
 impl Drop for VkDeviceInner {
@@ -565,6 +567,11 @@ impl VkDeviceInner {
     #[cfg(unix)]
     pub(crate) fn can_share(&self) -> bool {
         self.external_memory_fd.is_some() && self.external_semaphore_fd.is_some()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn can_export_dmabuf(&self) -> bool {
+        self.external_memory_fd.is_some() && self.can_dmabuf
     }
 }
 
@@ -843,11 +850,14 @@ impl VkContext {
         #[cfg(unix)]
         let mut enable_sharing = false;
         #[cfg(unix)]
+        let mut enable_dmabuf = false;
+        #[cfg(unix)]
         {
             let ext_mem = ash::khr::external_memory::NAME;
             let ext_mem_fd = ash::khr::external_memory_fd::NAME;
             let ext_sem = ash::khr::external_semaphore::NAME;
             let ext_sem_fd = ash::khr::external_semaphore_fd::NAME;
+            let ext_dmabuf = ash::ext::external_memory_dma_buf::NAME;
             let ded_alloc = ash::khr::dedicated_allocation::NAME;
             let get_mem_req2 = ash::khr::get_memory_requirements2::NAME;
             if has_dev_ext(ext_mem)
@@ -862,6 +872,33 @@ impl VkContext {
                 if has_dev_ext(ded_alloc) && has_dev_ext(get_mem_req2) {
                     enabled_exts.push(ded_alloc.as_ptr());
                     enabled_exts.push(get_mem_req2.as_ptr());
+                }
+                if has_dev_ext(ext_dmabuf) {
+                    let dma = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+                    let dma_info = vk::PhysicalDeviceExternalBufferInfo::default()
+                        .usage(
+                            vk::BufferUsageFlags::STORAGE_BUFFER
+                                | vk::BufferUsageFlags::TRANSFER_DST,
+                        )
+                        .handle_type(dma);
+                    let mut dma_props = vk::ExternalBufferProperties::default();
+                    // SAFETY: Vulkan 1.1 physical-device query on `physical`.
+                    unsafe {
+                        inst.instance.get_physical_device_external_buffer_properties(
+                            physical,
+                            &dma_info,
+                            &mut dma_props,
+                        );
+                    }
+                    let props = dma_props.external_memory_properties;
+                    if props
+                        .external_memory_features
+                        .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+                        && props.compatible_handle_types.contains(dma)
+                    {
+                        enabled_exts.push(ext_dmabuf.as_ptr());
+                        enable_dmabuf = true;
+                    }
                 }
                 enable_sharing = true;
             }
@@ -912,6 +949,8 @@ impl VkContext {
             external_memory_fd,
             #[cfg(unix)]
             external_semaphore_fd,
+            #[cfg(unix)]
+            can_dmabuf: enable_dmabuf,
         });
 
         let pool_info = vk::CommandPoolCreateInfo::default()
@@ -2232,7 +2271,11 @@ impl VkContext {
         Ok(())
     }
 
-    fn build_present_uniforms(&self, params: PresentParams) -> PresentUniforms {
+    fn build_present_uniforms(
+        &self,
+        params: PresentParams,
+        stride_u32: Option<u32>,
+    ) -> PresentUniforms {
         let scale = self.targets.scale;
         let (out_w, out_h) =
             params.layout.dimensions_scaled_rotated(params.gap, scale, params.rotation);
@@ -2258,7 +2301,7 @@ impl VkContext {
         PresentUniforms {
             out_w,
             out_h,
-            stride_u32: out_w,
+            stride_u32: stride_u32.unwrap_or(out_w),
             fxaa_enabled: u32::from(params.fxaa),
             num_rects: num_rects as u32,
             rotation: params.rotation.as_u32(),
@@ -2276,7 +2319,7 @@ impl VkContext {
         out: &mut [u8],
     ) -> Result<(u32, u32), Error> {
         self.wait_2d()?;
-        let uniforms = self.build_present_uniforms(params);
+        let uniforms = self.build_present_uniforms(params, None);
         let byte_len = (uniforms.out_w as usize) * (uniforms.out_h as usize) * 4;
         assert_eq!(out.len(), byte_len, "present_to_pixels output buffer size mismatch");
 
@@ -2361,7 +2404,7 @@ impl VkContext {
         signal_ready: vk::Semaphore,
     ) -> Result<(u32, u32), Error> {
         self.wait_2d()?;
-        let uniforms = self.build_present_uniforms(params);
+        let uniforms = self.build_present_uniforms(params, None);
         self.bind_present_output_buffer(target_buffer);
         self.buf_present_uniforms.write_bytes(0, slice_as_bytes(std::slice::from_ref(&uniforms)));
 
@@ -2454,6 +2497,84 @@ impl VkContext {
         }
         self.in_flight_2d = true;
         self.in_flight_post3d = pending.map(|(p, _)| p);
+        Ok((uniforms.out_w, uniforms.out_h))
+    }
+
+    /// Runs `composite2d.comp` (if pending) + `present.comp` directly into a linear `DMA_BUF_EXT`
+    /// buffer with 256-byte row stride alignment and waits for GPU completion before returning.
+    #[cfg(unix)]
+    pub(crate) fn present_to_dmabuf(
+        &mut self,
+        params: PresentParams,
+        target_buffer: vk::Buffer,
+        stride_pixels: u32,
+    ) -> Result<(u32, u32), Error> {
+        self.wait_2d()?;
+        let uniforms = self.build_present_uniforms(params, Some(stride_pixels));
+        self.bind_present_output_buffer(target_buffer);
+        self.buf_present_uniforms.write_bytes(0, slice_as_bytes(std::slice::from_ref(&uniforms)));
+
+        let cmd = self.cmd_2d;
+        let pending = self.pending_composite.take();
+        // SAFETY: `cmd_2d` is idle and `target_buffer` stays alive until `self.wait_2d()` finishes.
+        unsafe {
+            let d = &self.dev.device;
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| vk_err("vkResetCommandBuffer(dmabuf)", e))?;
+            d.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|e| vk_err("vkBeginCommandBuffer(dmabuf)", e))?;
+        }
+
+        if let Some((post_idx, push)) = pending {
+            self.record_composite_2d(cmd, post_idx, push);
+        }
+
+        // SAFETY: `top_screen` and `bot_screen` are in SHADER_READ_ONLY_OPTIMAL.
+        unsafe {
+            let d = &self.dev.device;
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines.pipe_present);
+            d.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipelines.pl_present,
+                0,
+                &[self.ds_present],
+                &[],
+            );
+            d.cmd_dispatch(cmd, uniforms.out_w.div_ceil(16), uniforms.out_h.div_ceil(16), 1);
+
+            let release = vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::empty())
+                .src_queue_family_index(self.dev.queue_family)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                .buffer(target_buffer)
+                .offset(0)
+                .size(vk::WHOLE_SIZE);
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[release],
+                &[],
+            );
+
+            d.end_command_buffer(cmd).map_err(|e| vk_err("vkEndCommandBuffer(dmabuf)", e))?;
+
+            let cmds = [cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            d.queue_submit(self.dev.queue, &[submit], self.fence_2d)
+                .map_err(|e| vk_err("vkQueueSubmit(dmabuf)", e))?;
+        }
+        self.in_flight_2d = true;
+        self.in_flight_post3d = pending.map(|(p, _)| p);
+        self.wait_2d()?;
         Ok((uniforms.out_w, uniforms.out_h))
     }
 }

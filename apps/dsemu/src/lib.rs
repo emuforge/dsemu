@@ -14,7 +14,9 @@ use dsemu_core::spi::{FirmwareLanguage, FirmwareProfile};
 use forge_app::clock::local_time;
 use forge_app::screen::Screen;
 #[cfg(all(unix, not(target_family = "wasm")))]
-use forge_app::screen::{SharedBuffer, SharedPicture};
+use forge_app::screen::{
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, DmabufPicture, SharedBuffer, SharedPicture,
+};
 use forge_app::standalone::{
     Button, Console, Core, Emulator, Input, Opens, PLAYERS, Pointer, Setting, Start, Values,
 };
@@ -389,6 +391,8 @@ struct Game {
     jit: Option<DsemuJit>,
     #[cfg(all(unix, not(target_family = "wasm")))]
     sharing: SharingState,
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    dmabuf: SharingState,
 }
 
 impl Game {
@@ -485,6 +489,8 @@ impl Game {
             jit,
             #[cfg(all(unix, not(target_family = "wasm")))]
             sharing: SharingState::Unknown,
+            #[cfg(all(unix, not(target_family = "wasm")))]
+            dmabuf: SharingState::Unknown,
         })
     }
 
@@ -622,6 +628,47 @@ impl Console for Game {
         let swap = self.effective_swap_screens();
         #[cfg(not(target_family = "wasm"))]
         if let Some(vk) = self.vulkan.as_mut() {
+            #[cfg(unix)]
+            if screen.accepts_dmabuf() && self.dmabuf != SharingState::Off {
+                if self.dmabuf == SharingState::Unknown {
+                    let ok = vk.supports_dmabuf();
+                    if !ok {
+                        eprintln!(
+                            "dsemu: Vulkan device '{}' does not support DMA-BUF export; using copy",
+                            vk.device_info().name
+                        );
+                    }
+                    self.dmabuf = if ok { SharingState::On } else { SharingState::Off };
+                }
+                if self.dmabuf == SharingState::On {
+                    match vk.present_dmabuf_transformed(self.layout, self.gap, self.rotation, swap)
+                    {
+                        Ok(frame) => {
+                            let pic = DmabufPicture {
+                                fd: frame.fd,
+                                size: frame.size,
+                                offset: frame.offset,
+                                stride: frame.stride,
+                                drm_format: DRM_FORMAT_ABGR8888,
+                                modifier: DRM_FORMAT_MOD_LINEAR,
+                            };
+                            if let Err(why) = screen.dmabuf(pic) {
+                                eprintln!("dsemu: zero-copy DMA-BUF rejected ({why}); using copy");
+                                vk.stop_dmabuf();
+                                self.dmabuf = SharingState::Off;
+                            } else {
+                                return Ok(());
+                            }
+                        }
+                        Err(why) => {
+                            eprintln!("dsemu: present_dmabuf failed ({why}); using copy");
+                            vk.stop_dmabuf();
+                            self.dmabuf = SharingState::Off;
+                        }
+                    }
+                }
+            }
+
             #[cfg(unix)]
             if let Some(gl) = screen.sharing() {
                 if self.sharing == SharingState::Unknown {
