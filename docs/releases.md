@@ -3,6 +3,14 @@
 Versioned release notes for dsemu. Live per-game compatibility results are tracked in the
 [compatibility database](https://emuforge.org/emulators/dsemu/compatibility/), never here.
 
+## 0.1.2
+
+The same emulation as 0.1.1. A game streamed from an emuforge server is encoded where the GPU drew it.
+
+- **Streaming from a server:** where emuserver streams the game, each frame goes to the GPU's video encoder
+  where it was drawn, as a Linux dmabuf, and is not read back. The app's own window is as before.
+- **For front ends:** core interface 0.4 (`Screen::accepts_dmabuf` and `show_dmabuf`).
+
 ## 0.1.1
 
 The same emulation as 0.1.0, with the newer shared app and core interface from `forge`.

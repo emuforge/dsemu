@@ -654,7 +654,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "dsemu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dsemu-core",
  "dsemu-jit",
@@ -664,14 +664,14 @@ dependencies = [
 
 [[package]]
 name = "dsemu-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-state",
 ]
 
 [[package]]
 name = "dsemu-dev"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dsemu-core",
  "dsemu-jit",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "dsemu-jit"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "dsemu-lab"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dsemu-core",
  "forge-app",
@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "dsemu-libretro"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dsemu",
  "forge-c",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "dsemu-vulkan"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ash",
  "dsemu-core",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "dsemu-wasm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dsemu",
  "forge-wasm",
