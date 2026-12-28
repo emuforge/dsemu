@@ -393,6 +393,8 @@ struct Game {
     sharing: SharingState,
     #[cfg(all(unix, not(target_family = "wasm")))]
     dmabuf: SharingState,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pictures: forge_app::gpu_picture::GpuPictures,
 }
 
 impl Game {
@@ -491,6 +493,8 @@ impl Game {
             sharing: SharingState::Unknown,
             #[cfg(all(unix, not(target_family = "wasm")))]
             dmabuf: SharingState::Unknown,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            pictures: forge_app::gpu_picture::GpuPictures::default(),
         })
     }
 
@@ -628,6 +632,22 @@ impl Console for Game {
         let swap = self.effective_swap_screens();
         #[cfg(not(target_family = "wasm"))]
         if let Some(vk) = self.vulkan.as_mut() {
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            if vk.shows_pictures() && self.pictures.wanted(screen) {
+                let shown = match vk.present_picture(self.layout, self.gap, self.rotation, swap) {
+                    Ok(Some(picture)) => self.pictures.show(screen, picture),
+                    Ok(None) => Ok(()),
+                    Err(why) => {
+                        self.pictures.give_up(screen);
+                        Err(why.message)
+                    }
+                };
+                match shown {
+                    Ok(()) => return Ok(()),
+                    Err(why) => eprintln!("dsemu: pictures are copied from now on: {why}"),
+                }
+            }
+
             #[cfg(unix)]
             if screen.accepts_dmabuf() && self.dmabuf != SharingState::Off {
                 if self.dmabuf == SharingState::Unknown {

@@ -90,10 +90,13 @@ wall time, 0 late frames, 0 audio underruns):
    branchless ADPCM step tables, and early skipping of disabled SPU channels.
 6. **Hardware Vulkan renderer and FastMem Cranelift JIT:** uber-shader Vulkan 3D rasterizer and
    layered 2D/3D compositor with dirty VRAM block uploads, batched submissions, and Unix DMA-BUF
-   zero-copy sharing; Cranelift ARM9/ARM7 recompiler (`opt_level = "speed"`, backtracking regalloc)
+   zero-copy sharing; on Android and macOS the window shows the picture from the GPU's memory
+   (`forge-gpu-picture`), whose gain was not measured; Cranelift ARM9/ARM7 recompiler (`opt_level = "speed"`, backtracking regalloc)
    with 16 KB FastMem read/write lookup tables and zero-cost SMC write protection, `CallConv::Tail`
    XOR-folded L1 block chaining, cold basic-block stepping, cycle-exact idle-loop skipping, and
    per-frame compile budgeting.
+7. **Performance hints on Android:** `forge-app` reports the work of each frame to the system, which
+   chooses the cores and their speed. No thread is bound to a core. What this gains was not measured.
 
 ## Reproducing benchmarks
 

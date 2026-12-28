@@ -13,6 +13,8 @@
 #![deny(unsafe_code)]
 
 mod geometry;
+#[cfg(any(target_os = "android", target_os = "macos"))]
+mod pictures;
 mod shaders;
 mod share;
 mod vulkan;
@@ -144,6 +146,8 @@ pub struct VulkanRenderer {
     sharing: share::SharingRing,
     #[cfg(unix)]
     dmabuf: share::DmabufTarget,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pictures: Option<pictures::Pictures>,
     ctx: VkContext,
     config: VulkanConfig,
     packed: PackedFrame3d,
@@ -168,8 +172,12 @@ impl VulkanRenderer {
         let sharing = share::SharingRing::new(std::sync::Arc::clone(&ctx.dev));
         #[cfg(unix)]
         let dmabuf = share::DmabufTarget::new(std::sync::Arc::clone(&ctx.dev));
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let pictures = pictures::Pictures::new(&ctx.dev);
         Ok(Self {
             ctx,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            pictures,
             #[cfg(unix)]
             sharing,
             #[cfg(unix)]
@@ -193,6 +201,32 @@ impl VulkanRenderer {
     #[must_use]
     pub fn supports_sharing(&self) -> bool {
         self.ctx.dev.can_share()
+    }
+
+    /// Whether the system can show this GPU's pictures from where they are (Android and macOS).
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    #[must_use]
+    pub const fn shows_pictures(&self) -> bool {
+        self.pictures.is_some()
+    }
+
+    /// Renders the final composited layout into a picture that the system shows from where it is.
+    /// `None` while all pictures are shown or wait to be.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub fn present_picture(
+        &mut self,
+        layout: ScreenLayout,
+        gap: u32,
+        rotation: ScreenRotation,
+        swap_screens: bool,
+    ) -> Result<Option<forge_gpu_picture::Frame>, Error> {
+        let size = self.output_dimensions_transformed(layout, gap, rotation);
+        let params = PresentParams { layout, gap, rotation, swap_screens, fxaa: self.config.fxaa };
+        let Some(pictures) = &mut self.pictures else {
+            let message = "the GPU shares no pictures".into();
+            return Err(Error { device_lost: false, message });
+        };
+        pictures.present(&mut self.ctx, params, size)
     }
 
     /// Returns true if this Vulkan device can export linear Linux DMA-BUF frames.

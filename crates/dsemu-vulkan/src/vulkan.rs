@@ -363,6 +363,11 @@ pub(crate) struct VkDeviceInner {
     pub external_semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
     #[cfg(unix)]
     pub can_dmabuf: bool,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    physical: vk::PhysicalDevice,
+    /// Whether what [`forge_gpu_picture`] needs is on.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub shows_pictures: bool,
 }
 
 impl Drop for VkDeviceInner {
@@ -562,6 +567,19 @@ impl VkDeviceInner {
             depth_view,
             layout: vk::ImageLayout::UNDEFINED,
         })
+    }
+
+    /// The ring of the pictures that the system shows from where they are.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub(crate) fn picture_ring(&self) -> Option<forge_gpu_picture::Ring> {
+        if !self.shows_pictures {
+            return None;
+        }
+        // SAFETY: The device was made from this instance with the extensions, and
+        // `pictures::Pictures` frees the ring before it.
+        unsafe {
+            forge_gpu_picture::Ring::new(&self._instance.instance, self.physical, &self.device)
+        }
     }
 
     #[cfg(unix)]
@@ -904,6 +922,18 @@ impl VkContext {
             }
         }
 
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let shows_pictures = forge_gpu_picture::extensions(has_dev_ext).is_some_and(|needed| {
+            for name in needed {
+                // SAFETY: Every name in the list is a NUL-terminated string.
+                let is_on = |on: &*const c_char| unsafe { CStr::from_ptr(*on) } == *name;
+                if !enabled_exts.iter().any(is_on) {
+                    enabled_exts.push(name.as_ptr());
+                }
+            }
+            true
+        });
+
         let priorities = [1.0f32];
         let queue_infos = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
@@ -951,6 +981,10 @@ impl VkContext {
             external_semaphore_fd,
             #[cfg(unix)]
             can_dmabuf: enable_dmabuf,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            physical,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            shows_pictures,
         });
 
         let pool_info = vk::CommandPoolCreateInfo::default()
@@ -2498,6 +2532,109 @@ impl VkContext {
         self.in_flight_2d = true;
         self.in_flight_post3d = pending.map(|(p, _)| p);
         Ok((uniforms.out_w, uniforms.out_h))
+    }
+
+    /// Runs `composite2d.comp` (if pending) + `present.comp` into `target_buffer`, and copies that
+    /// into a picture that Android or macOS shows from where it is.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub(crate) fn present_to_picture(
+        &mut self,
+        params: PresentParams,
+        target_buffer: vk::Buffer,
+        ring: &forge_gpu_picture::Ring,
+        target: &forge_gpu_picture::Target,
+    ) -> Result<(u32, u32), Error> {
+        self.wait_2d()?;
+        let uniforms = self.build_present_uniforms(params, None);
+        self.bind_present_output_buffer(target_buffer);
+        self.buf_present_uniforms.write_bytes(0, slice_as_bytes(std::slice::from_ref(&uniforms)));
+
+        let cmd = self.cmd_2d;
+        let pending = self.pending_composite.take();
+        // SAFETY: `cmd_2d` is idle, and the caller keeps `target_buffer` and `ring` until the device is.
+        unsafe {
+            let d = &self.dev.device;
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| vk_err("vkResetCommandBuffer(picture)", e))?;
+            d.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|e| vk_err("vkBeginCommandBuffer(picture)", e))?;
+        }
+
+        if let Some((post_idx, push)) = pending {
+            self.record_composite_2d(cmd, post_idx, push);
+        }
+
+        // SAFETY: `top_screen` and `bot_screen` are in SHADER_READ_ONLY_OPTIMAL.
+        unsafe {
+            let d = &self.dev.device;
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines.pipe_present);
+            d.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipelines.pl_present,
+                0,
+                &[self.ds_present],
+                &[],
+            );
+            d.cmd_dispatch(cmd, uniforms.out_w.div_ceil(16), uniforms.out_h.div_ceil(16), 1);
+
+            let written = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[written],
+                &[],
+                &[],
+            );
+            ring.copy_buffer(cmd, target, target_buffer, 0, uniforms.out_w);
+
+            d.end_command_buffer(cmd).map_err(|e| vk_err("vkEndCommandBuffer(picture)", e))?;
+
+            let cmds = [cmd];
+            let (waits, signals) = (target.wait.as_slice(), target.signal.as_slice());
+            let stages = [vk::PipelineStageFlags::TRANSFER];
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(&cmds)
+                .wait_semaphores(waits)
+                .wait_dst_stage_mask(&stages[..waits.len()])
+                .signal_semaphores(signals);
+            d.queue_submit(self.dev.queue, &[submit], self.fence_2d)
+                .map_err(|e| vk_err("vkQueueSubmit(picture)", e))?;
+        }
+        self.in_flight_2d = true;
+        self.in_flight_post3d = pending.map(|(p, _)| p);
+        // An `IOSurface` has no fence that the window waits for.
+        #[cfg(target_os = "macos")]
+        self.wait_2d()?;
+        Ok((uniforms.out_w, uniforms.out_h))
+    }
+
+    /// The buffer that [`Self::present_to_picture`] writes, for a picture of `size`.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub(crate) fn picture_buffer(
+        &mut self,
+        buffer: &mut Option<GpuBuffer>,
+        size: (u32, u32),
+    ) -> Result<vk::Buffer, Error> {
+        let bytes = u64::from(size.0) * u64::from(size.1) * 4;
+        if let Some(there) = buffer
+            && there.size >= bytes
+        {
+            return Ok(there.buffer);
+        }
+        self.wait_2d()?;
+        self.bound_present_buf = vk::Buffer::null();
+        *buffer = None;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
+        Ok(buffer.insert(self.dev.create_buffer(bytes, usage, false)?).buffer)
     }
 
     /// Runs `composite2d.comp` (if pending) + `present.comp` directly into a linear `DMA_BUF_EXT`
