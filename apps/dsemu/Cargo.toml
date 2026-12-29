@@ -19,6 +19,7 @@ activity = []
 [dependencies]
 forge-app.workspace = true
 dsemu-core = { path = "../../crates/dsemu-core" }
+dsemu-gpu-packet = { path = "../../crates/dsemu-gpu-packet" }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 dsemu-jit = { path = "../../crates/dsemu-jit" }

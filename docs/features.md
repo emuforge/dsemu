@@ -35,7 +35,7 @@ emuforge emulators alongside Nintendo DS (NTR) hardware emulation. **State** is 
 | ARM946E-S (67 MHz ARMv5TE + CP15 + ITCM/DTCM + PU) and ARM7TDMI (33 MHz ARMv4T) | done (safe interpreter + Cranelift JIT) |
 | Built-in FreeBIOS (BSD-2-Clause) and generated SPI firmware (configurable language and color) | done |
 | Dual 2D engines (A & B), VRAM banks A..I, display capture (`DISPCAPCNT`), `DISP_MMEM_FIFO` | done |
-| 3D geometry engine (GXFIFO, matrix stacks, lighting, clipping), software rasterizer, and Vulkan hardware renderer | done |
+| 3D geometry engine (GXFIFO, matrix stacks, lighting, clipping), software rasterizer, Vulkan hardware renderer, and WebAssembly `DS3D` WebGPU/WebGL2 packet renderer | done |
 | 16-channel SPU (PCM8, PCM16, IMA-ADPCM, PSG, Noise), 2 capture units, hardware mixer | done |
 | Slot-1 retail cartridges: KEY1/KEY2, EEPROM (512 B..128 KiB), Flash (256 KiB..1 MiB), FRAM, IR | done |
 | Real-time clock (Seiko S-35180A) with host local wall-clock seeding in standalone | done |

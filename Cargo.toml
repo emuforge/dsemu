@@ -40,3 +40,16 @@ opt-level = 1
 lto = "thin"
 codegen-units = 4
 debug = "line-tables-only"
+
+[patch."https://github.com/emuforge/forge"]
+forge-app = { path = "../forge/crates/forge-app" }
+forge-c = { path = "../forge/crates/forge-c" }
+forge-disc = { path = "../forge/crates/forge-disc" }
+forge-gpu-picture = { path = "../forge/crates/forge-gpu-picture" }
+forge-jit-memory = { path = "../forge/crates/forge-jit-memory" }
+forge-libretro = { path = "../forge/crates/forge-libretro" }
+forge-menu = { path = "../forge/crates/forge-menu" }
+forge-state = { path = "../forge/crates/forge-state" }
+forge-sweep = { path = "../forge/crates/forge-sweep" }
+forge-wasm = { path = "../forge/crates/forge-wasm" }
+forge-zip = { path = "../forge/crates/forge-zip" }

@@ -1,0 +1,16 @@
+[package]
+name = "dsemu-gpu-packet"
+description = "Portable zero-import DS3D GPU command-packet backend for dsemu WebGPU/WebGL2 WASM hosts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dsemu-core = { path = "../dsemu-core" }

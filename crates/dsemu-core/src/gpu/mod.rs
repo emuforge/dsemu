@@ -678,7 +678,13 @@ impl Gpu {
                     );
                     // Only read back 1x 3D pixels when Source A is used (modes 0, 2, 3).
                     if ((self.capture_cnt >> 29) & 0x3) != 1 {
-                        backend.readback_3d_1x(&mut hw_frame.capture_3d_1x);
+                        if backend.uses_cpu_readback_3d() {
+                            self.rend3d.restart_frame();
+                            self.rend3d.render_frame(&self.gpu3d, &mut self.vram);
+                            self.rend3d.copy_frame_1x(&mut hw_frame.capture_3d_1x);
+                        } else {
+                            backend.readback_3d_1x(&mut hw_frame.capture_3d_1x);
+                        }
                     }
                 } else {
                     hw_frame.capture = None;

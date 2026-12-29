@@ -2351,6 +2351,17 @@ impl SoftRenderer3d {
     }
 }
 
+impl SoftRenderer3d {
+    /// Copies the un-scrolled 256x192 18-bit RGB + 5-bit alpha 3D framebuffer into `out`.
+    pub fn copy_frame_1x(&self, out: &mut [u32; 256 * 192]) {
+        for line in 0..192 {
+            let start = line * SCANLINE_WIDTH + FIRST_PIXEL_OFFSET;
+            out[line * 256..(line + 1) * 256]
+                .copy_from_slice(&self.color_buffer[start..start + 256]);
+        }
+    }
+}
+
 impl Gpu3dRenderer for SoftRenderer3d {
     fn reset(&mut self) {
         self.color_buffer.fill(0);

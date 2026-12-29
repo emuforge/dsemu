@@ -7,10 +7,12 @@ use std::sync::OnceLock;
 use dsemu_core::Nds;
 #[cfg(not(target_family = "wasm"))]
 use dsemu_core::arm::CpuJitBackend;
-#[cfg(not(target_family = "wasm"))]
 use dsemu_core::gpu::hw::HwGraphicsBackend;
 use dsemu_core::gpu::{ScreenLayout, ScreenRotation};
 use dsemu_core::spi::{FirmwareLanguage, FirmwareProfile};
+use dsemu_gpu_packet::{
+    DS3D_FORMAT, PacketConfig, PacketGpuBackend, PacketTexFilter, PresentLayout,
+};
 use forge_app::clock::local_time;
 use forge_app::screen::Screen;
 #[cfg(all(unix, not(target_family = "wasm")))]
@@ -79,7 +81,6 @@ const SETTING_AA: usize = 5;
 const SETTING_TEX_FILTER: usize = 6;
 const SETTING_LANGUAGE: usize = 7;
 const SETTING_FAVORITE_COLOR: usize = 8;
-#[cfg(not(target_family = "wasm"))]
 const SETTING_GPU: usize = 9;
 #[cfg(not(target_family = "wasm"))]
 const SETTING_CPU: usize = 10;
@@ -140,13 +141,22 @@ fn scale_from_setting(v: i32) -> u32 {
     SCALES.get(usize::try_from(v).unwrap_or(1)).copied().unwrap_or(2)
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn tex_filter_from_setting(v: i32) -> TextureFilter {
+fn packet_tex_filter_from_setting(v: i32) -> PacketTexFilter {
     match v {
-        1 => TextureFilter::Bilinear,
-        2 => TextureFilter::Anisotropic4x,
-        3 => TextureFilter::Anisotropic16x,
-        _ => TextureFilter::Nearest,
+        1 => PacketTexFilter::Bilinear,
+        2 => PacketTexFilter::Anisotropic4x,
+        3 => PacketTexFilter::Anisotropic16x,
+        _ => PacketTexFilter::Nearest,
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn vk_tex_filter(filter: PacketTexFilter) -> TextureFilter {
+    match filter {
+        PacketTexFilter::Nearest => TextureFilter::Nearest,
+        PacketTexFilter::Bilinear => TextureFilter::Bilinear,
+        PacketTexFilter::Anisotropic4x => TextureFilter::Anisotropic4x,
+        PacketTexFilter::Anisotropic16x => TextureFilter::Anisotropic16x,
     }
 }
 
@@ -373,7 +383,7 @@ enum SharingState {
 
 struct Game {
     nds: Nds,
-    data: Vec<u8>,
+    id: String,
     battery: Option<Vec<u8>>,
     layout: ScreenLayout,
     rotation: ScreenRotation,
@@ -383,8 +393,9 @@ struct Game {
     gap: u32,
     render_scale: u32,
     fxaa: bool,
-    #[cfg(not(target_family = "wasm"))]
-    tex_filter: TextureFilter,
+    tex_filter: PacketTexFilter,
+    gpu_software_only: bool,
+    packet_gpu: Option<PacketGpuBackend>,
     #[cfg(not(target_family = "wasm"))]
     vulkan: Option<VulkanRenderer>,
     #[cfg(not(target_family = "wasm"))]
@@ -399,10 +410,11 @@ struct Game {
 
 impl Game {
     fn load(game: &[u8], start: &Start) -> Result<Self, String> {
-        let game = forge_app::files::read_game_bytes(game, emulator().files)?;
-        if game.len() < 0x200 {
+        let raw = forge_app::files::read_game_cow(game, emulator().files)?;
+        if raw.len() < 0x200 {
             return Err("file is too small to be a Nintendo DS cartridge".into());
         }
+        let id = forge_app::files::game_id(&raw);
         let mut nds = Nds::new();
         let profile = FirmwareProfile {
             language: language_from_setting(start.get(SETTING_LANGUAGE).copied().unwrap_or(0)),
@@ -411,7 +423,7 @@ impl Game {
             ..FirmwareProfile::default()
         };
         nds.set_firmware_profile(&profile);
-        nds.load_rom(&game, None)?;
+        nds.load_rom(&raw, None)?;
         nds.set_rtc_unix_time(local_time());
         let battery = nds.save_data().map(<[u8]>::to_vec);
 
@@ -421,14 +433,13 @@ impl Game {
         let gap = gap_from_setting(start.get(SETTING_GAP).copied().unwrap_or(0));
         let render_scale = scale_from_setting(start.get(SETTING_SCALE).copied().unwrap_or(1));
         let fxaa = start.get(SETTING_AA).copied().unwrap_or(0) != 0;
-
-        #[cfg(not(target_family = "wasm"))]
         let tex_filter =
-            tex_filter_from_setting(start.get(SETTING_TEX_FILTER).copied().unwrap_or(0));
+            packet_tex_filter_from_setting(start.get(SETTING_TEX_FILTER).copied().unwrap_or(0));
+        let gpu_choice = start.get(SETTING_GPU).copied().unwrap_or(0);
+        let gpu_software_only = gpu_choice == 1;
 
         #[cfg(not(target_family = "wasm"))]
         let vulkan = {
-            let gpu_choice = start.get(SETTING_GPU).copied().unwrap_or(0);
             let target_device: Option<Option<String>> = match gpu_choice {
                 // Automatic: use best hardware Vulkan GPU if detected, else Software (CPU).
                 0 => BEST_GPU.get().and_then(|opt| opt.as_ref().map(|name| Some(name.clone()))),
@@ -441,7 +452,8 @@ impl Game {
                     .map(Some),
             };
             if let Some(dev_name) = target_device {
-                let cfg = VulkanConfig { render_scale, tex_filter, fxaa };
+                let cfg =
+                    VulkanConfig { render_scale, tex_filter: vk_tex_filter(tex_filter), fxaa };
                 match VulkanRenderer::new(dev_name.as_deref(), cfg) {
                     Ok(vk) => Some(vk),
                     Err(err) => {
@@ -473,7 +485,7 @@ impl Game {
 
         Ok(Self {
             nds,
-            data: game,
+            id,
             battery,
             layout,
             rotation,
@@ -483,8 +495,9 @@ impl Game {
             gap,
             render_scale,
             fxaa,
-            #[cfg(not(target_family = "wasm"))]
             tex_filter,
+            gpu_software_only,
+            packet_gpu: None,
             #[cfg(not(target_family = "wasm"))]
             vulkan,
             #[cfg(not(target_family = "wasm"))]
@@ -498,6 +511,21 @@ impl Game {
         })
     }
 
+    const fn packet_config(&self) -> PacketConfig {
+        PacketConfig {
+            render_scale: self.render_scale,
+            tex_filter: self.tex_filter,
+            fxaa: self.fxaa,
+        }
+    }
+
+    fn apply_packet_config(&mut self) {
+        let cfg = self.packet_config();
+        if let Some(pkt) = self.packet_gpu.as_mut() {
+            pkt.set_config(cfg);
+        }
+    }
+
     const fn effective_swap_screens(&self) -> bool {
         self.swap_screens_setting ^ self.swap_screens_hotkey
     }
@@ -505,6 +533,9 @@ impl Game {
     fn active_render_scale(&self) -> u32 {
         #[cfg(not(target_family = "wasm"))]
         if self.vulkan.is_some() {
+            return self.render_scale;
+        }
+        if self.packet_gpu.is_some() {
             return self.render_scale;
         }
         1
@@ -515,7 +546,7 @@ impl Game {
         if let Some(vk) = self.vulkan.as_mut() {
             let cfg = VulkanConfig {
                 render_scale: self.render_scale,
-                tex_filter: self.tex_filter,
+                tex_filter: vk_tex_filter(self.tex_filter),
                 fxaa: self.fxaa,
             };
             if let Err(err) = vk.set_config(cfg) {
@@ -528,7 +559,11 @@ impl Game {
 
 impl Console for Game {
     fn data(&self) -> Vec<u8> {
-        self.data.clone()
+        Vec::new()
+    }
+
+    fn game_id(&self) -> Option<String> {
+        Some(self.id.clone())
     }
 
     fn title(&self) -> Option<String> {
@@ -553,7 +588,20 @@ impl Console for Game {
             ("Backend", format!("Software ({cpu_label}, {})", self.nds.save_label()))
         }
         #[cfg(target_family = "wasm")]
-        ("Save", self.nds.save_label())
+        {
+            if self.packet_gpu.is_some() {
+                (
+                    "Backend",
+                    format!(
+                        "WebGPU/WebGL2 DS3D ({}x, {})",
+                        self.render_scale,
+                        self.nds.save_label()
+                    ),
+                )
+            } else {
+                ("Backend", format!("Software ({})", self.nds.save_label()))
+            }
+        }
     }
 
     fn uses_mouse(&self) -> bool {
@@ -591,7 +639,11 @@ impl Console for Game {
 
         #[cfg(not(target_family = "wasm"))]
         {
-            let hw = self.vulkan.as_mut().map(|vk| vk as &mut dyn HwGraphicsBackend);
+            let hw = if let Some(vk) = self.vulkan.as_mut() {
+                Some(vk as &mut dyn HwGraphicsBackend)
+            } else {
+                self.packet_gpu.as_mut().map(|p| p as &mut dyn HwGraphicsBackend)
+            };
             let jit = self.jit.as_mut().map(|j| j as &mut dyn CpuJitBackend);
             self.nds.run_frame_with_backends(hw, jit);
             if let Some(vk) = self.vulkan.as_mut()
@@ -603,7 +655,11 @@ impl Console for Game {
         }
         #[cfg(target_family = "wasm")]
         {
-            self.nds.run_frame();
+            if let Some(pkt) = self.packet_gpu.as_mut() {
+                self.nds.run_frame_with_hw(pkt);
+            } else {
+                self.nds.run_frame();
+            }
         }
 
         if self.nds.save_dirty() {
@@ -616,6 +672,9 @@ impl Console for Game {
     fn reset(&mut self) -> bool {
         self.nds.reset();
         self.nds.set_rtc_unix_time(local_time());
+        if let Some(pkt) = self.packet_gpu.as_mut() {
+            pkt.reset();
+        }
         #[cfg(not(target_family = "wasm"))]
         {
             if let Some(vk) = self.vulkan.as_mut() {
@@ -767,6 +826,27 @@ impl Console for Game {
             return Ok(());
         }
 
+        let wants_packet = !self.gpu_software_only && screen.accepts_gpu_packet(DS3D_FORMAT);
+        if wants_packet {
+            let cfg = self.packet_config();
+            let pkt = self.packet_gpu.get_or_insert_with(|| PacketGpuBackend::new(cfg));
+            if pkt.has_frame() {
+                let present = PresentLayout {
+                    layout: self.layout,
+                    gap: self.gap,
+                    rotation: self.rotation,
+                    swap_screens: swap,
+                };
+                let (w, h) = pkt.output_dimensions(present);
+                if let Some(buf) = screen.gpu_packet(DS3D_FORMAT, (w, h)) {
+                    pkt.write_packet(present, buf);
+                    return Ok(());
+                }
+            }
+        } else if self.packet_gpu.is_some() {
+            self.packet_gpu = None;
+        }
+
         let (w, h) = self.layout.dimensions_rotated(self.gap, self.rotation);
         let into = screen.pixels(w, h);
         self.nds.composite_rgba_transformed(self.layout, self.gap, self.rotation, swap, into);
@@ -801,20 +881,21 @@ impl Console for Game {
             SETTING_GAP => self.gap = gap_from_setting(value),
             SETTING_SCALE => {
                 self.render_scale = scale_from_setting(value);
+                self.apply_packet_config();
                 #[cfg(not(target_family = "wasm"))]
                 self.apply_vulkan_config();
             }
             SETTING_AA => {
                 self.fxaa = value != 0;
+                self.apply_packet_config();
                 #[cfg(not(target_family = "wasm"))]
                 self.apply_vulkan_config();
             }
             SETTING_TEX_FILTER => {
+                self.tex_filter = packet_tex_filter_from_setting(value);
+                self.apply_packet_config();
                 #[cfg(not(target_family = "wasm"))]
-                {
-                    self.tex_filter = tex_filter_from_setting(value);
-                    self.apply_vulkan_config();
-                }
+                self.apply_vulkan_config();
             }
             _ => {}
         }
@@ -826,6 +907,9 @@ impl Console for Game {
 
     fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
         self.nds.load_state(state)?;
+        if let Some(pkt) = self.packet_gpu.as_mut() {
+            pkt.reset();
+        }
         #[cfg(not(target_family = "wasm"))]
         {
             if let Some(vk) = self.vulkan.as_mut() {

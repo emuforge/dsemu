@@ -78,9 +78,9 @@ in `settings.txt`):
 | Screen rotation | `0°`, `90° CW`, `180°`, `270° CW` | Per-game, immediately |
 | Swap screens | `Off` / `On` | Per-game, immediately |
 | Screen gap | `None` (0 px), `Small (8 px)`, `Medium (24 px)`, `Large (48 px)` | Global, immediately |
-| Render scale | `1x (256x192)`, `2x (512x384)` (default), `3x`, `4x`, `6x`, `8x (2048x1536)` | Global, immediately (applies when Vulkan GPU is active) |
-| Anti-aliasing | `Off`, `FXAA` | Global, immediately (Vulkan GPU) |
-| Texture filtering | `Nearest`, `Bilinear`, `Anisotropic 4x`, `Anisotropic 16x` | Global, immediately (Vulkan GPU) |
+| Render scale | `1x (256x192)`, `2x (512x384)` (default), `3x`, `4x`, `6x`, `8x (2048x1536)` | Global, immediately (applies when Vulkan or browser WebGPU/WebGL2 GPU is active) |
+| Anti-aliasing | `Off`, `FXAA` | Global, immediately (Vulkan or WebGPU/WebGL2 GPU) |
+| Texture filtering | `Nearest`, `Bilinear`, `Anisotropic 4x`, `Anisotropic 16x` | Global, immediately (Vulkan or WebGPU/WebGL2 GPU) |
 | System language | `English`, `Japanese`, `French`, `German`, `Italian`, `Spanish` | Global, on reset |
 | Favorite color | 16 DS firmware profile colors (`Gray` through `Magenta`) | Global, on reset |
 | GPU | `Automatic` (best hardware Vulkan GPU, CPU software fallback), `Software (CPU)`, or specific Vulkan device | Global, on reset (native only) |
@@ -112,8 +112,9 @@ storage on Android/iOS. Use `--data-dir` to override.
   API with embedded Nintendo DS controller SVG/layout assets and ROM header identification
   (title, serial, region, revision).
 - **WebAssembly (`dsemu-wasm`):** Published as `<prefix>-wasm32.zip` (`dsemu.wasm`, `dsemu.json`,
-  `emuforge-wasm.mjs`, `emuforge-wasm.d.ts`) with zero host imports, running the safe-Rust
-  interpreter and software renderer directly in the browser.
+  `emuforge-wasm.mjs`, `emuforge-wasm.d.ts`, `emuforge-gpu.mjs`, `dsemu-gpu.mjs`) with zero host
+  imports, running the safe-Rust interpreter with optional `DS3D` WebGPU / WebGL2 hardware 3D
+  upscaling (1x..8x, texture filtering, FXAA, dual-screen layouts) and CPU software fallback.
 
 ## Platform notes
 

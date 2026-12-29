@@ -342,6 +342,13 @@ pub trait HwGraphicsBackend {
     /// since the previous frame.
     fn render_3d(&mut self, gpu3d: &Gpu3d, vram: &Vram, tex_vram_dirty: bool);
 
+    /// Returns `true` when `dsemu-core` should compute `DISPCAPCNT` 1x 3D readback on the CPU
+    /// using its built-in software 3D rasterizer instead of asking the backend to stall on a
+    /// synchronous GPU readback (used by zero-import WebAssembly packet backends).
+    fn uses_cpu_readback_3d(&self) -> bool {
+        false
+    }
+
     /// Invoked at `VCOUNT == 0` on `DISPCAPCNT` frames when CPU-visible VRAM needs the
     /// 1x 256x192 3D output (`R | G<<8 | B<<16 | A5<<24`, 6-bit RGB + 5-bit alpha).
     fn readback_3d_1x(&mut self, out: &mut [u32; SCREEN_PIXELS]);
