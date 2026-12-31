@@ -720,8 +720,18 @@ impl Console for Game {
                     self.dmabuf = if ok { SharingState::On } else { SharingState::Off };
                 }
                 if self.dmabuf == SharingState::On {
-                    match vk.present_dmabuf_transformed(self.layout, self.gap, self.rotation, swap)
-                    {
+                    let use_ring = screen.accepts_dmabuf_ring();
+                    match vk.present_dmabuf_ring_transformed(
+                        self.layout,
+                        self.gap,
+                        self.rotation,
+                        swap,
+                        |id| {
+                            if use_ring {
+                                screen.dmabuf_wait(id);
+                            }
+                        },
+                    ) {
                         Ok(frame) => {
                             let pic = DmabufPicture {
                                 fd: frame.fd,
@@ -731,8 +741,16 @@ impl Console for Game {
                                 drm_format: DRM_FORMAT_ABGR8888,
                                 modifier: DRM_FORMAT_MOD_LINEAR,
                             };
-                            if let Err(why) = screen.dmabuf(pic) {
+                            let res = if use_ring {
+                                screen.dmabuf_push(frame.id, pic)
+                            } else {
+                                screen.dmabuf(pic)
+                            };
+                            if let Err(why) = res {
                                 eprintln!("dsemu: zero-copy DMA-BUF rejected ({why}); using copy");
+                                if use_ring {
+                                    screen.dmabuf_wait(0);
+                                }
                                 vk.stop_dmabuf();
                                 self.dmabuf = SharingState::Off;
                             } else {
@@ -741,6 +759,9 @@ impl Console for Game {
                         }
                         Err(why) => {
                             eprintln!("dsemu: present_dmabuf failed ({why}); using copy");
+                            if use_ring {
+                                screen.dmabuf_wait(0);
+                            }
                             vk.stop_dmabuf();
                             self.dmabuf = SharingState::Off;
                         }

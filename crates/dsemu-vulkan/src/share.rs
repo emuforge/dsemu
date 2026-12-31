@@ -56,6 +56,8 @@ pub struct SharedFrame {
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmabufFrame {
+    /// Monotonic non-zero ring slot identifier used with `Screen::dmabuf_push` / `dmabuf_wait`.
+    pub id: u64,
     /// Borrowed Linux DMA-BUF file descriptor owned by the renderer until resized or dropped.
     pub fd: RawFd,
     /// Dimensions `(width, height)` in pixels.
@@ -67,12 +69,15 @@ pub struct DmabufFrame {
 }
 
 #[cfg(unix)]
+const DMABUF_RING_SLOTS: usize = 3;
+
+#[cfg(unix)]
 struct DmabufSlot {
+    id: u64,
     dev: Arc<VkDeviceInner>,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     fd: OwnedFd,
-    capacity: u64,
 }
 
 #[cfg(unix)]
@@ -86,43 +91,63 @@ impl Drop for DmabufSlot {
     }
 }
 
-/// Persistent linear DMA-BUF output target for zero-copy headless streaming.
+/// Persistent 3-slot linear DMA-BUF ring for pipelined zero-copy headless streaming.
 #[cfg(unix)]
 pub(crate) struct DmabufTarget {
     dev: Arc<VkDeviceInner>,
-    slot: Option<DmabufSlot>,
+    slots: Vec<DmabufSlot>,
+    capacity: u64,
+    next_id: u64,
+    cursor: usize,
 }
 
 #[cfg(unix)]
 impl DmabufTarget {
     pub(crate) fn new(dev: Arc<VkDeviceInner>) -> Self {
-        Self { dev, slot: None }
+        Self { dev, slots: Vec::new(), capacity: 0, next_id: 1, cursor: 0 }
     }
 
-    pub(crate) fn ensure_buffer(
-        &mut self,
-        needed_bytes: u64,
-    ) -> Result<(vk::Buffer, RawFd), Error> {
-        if let Some(slot) = &self.slot
-            && slot.capacity >= needed_bytes
-        {
-            return Ok((slot.buffer, slot.fd.as_raw_fd()));
+    pub(crate) fn needs_realloc(&self, needed_bytes: u64) -> bool {
+        self.slots.len() < DMABUF_RING_SLOTS || self.capacity < needed_bytes
+    }
+
+    pub(crate) fn ensure_ring(&mut self, needed_bytes: u64) -> Result<(), Error> {
+        if !self.needs_realloc(needed_bytes) {
+            return Ok(());
         }
-        self.slot = None;
+        self.slots.clear();
         let alloc_cap = needed_bytes.max(1024 * 576 * 4);
-        let slot = create_dmabuf_slot(&self.dev, alloc_cap)?;
-        let pair = (slot.buffer, slot.fd.as_raw_fd());
-        self.slot = Some(slot);
-        Ok(pair)
+        for _ in 0..DMABUF_RING_SLOTS {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            let slot = create_dmabuf_slot(&self.dev, id, alloc_cap)?;
+            self.slots.push(slot);
+        }
+        self.capacity = alloc_cap;
+        self.cursor = 0;
+        Ok(())
+    }
+
+    pub(crate) fn next_slot_id(&self) -> u64 {
+        self.slots[self.cursor].id
+    }
+
+    pub(crate) fn acquire_slot(&mut self) -> (u64, vk::Buffer, RawFd) {
+        let idx = self.cursor;
+        self.cursor = (self.cursor + 1) % self.slots.len();
+        let slot = &self.slots[idx];
+        (slot.id, slot.buffer, slot.fd.as_raw_fd())
     }
 
     pub(crate) fn clear(&mut self) {
-        self.slot = None;
+        self.slots.clear();
+        self.capacity = 0;
+        self.cursor = 0;
     }
 }
 
 #[cfg(unix)]
-fn create_dmabuf_slot(dev: &Arc<VkDeviceInner>, size: u64) -> Result<DmabufSlot, Error> {
+fn create_dmabuf_slot(dev: &Arc<VkDeviceInner>, id: u64, size: u64) -> Result<DmabufSlot, Error> {
     if !dev.can_export_dmabuf() {
         return Err(Error {
             device_lost: false,
@@ -199,7 +224,7 @@ fn create_dmabuf_slot(dev: &Arc<VkDeviceInner>, size: u64) -> Result<DmabufSlot,
     })?;
     // SAFETY: Vulkan returns a fresh owned file descriptor.
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    Ok(DmabufSlot { dev: Arc::clone(dev), buffer, memory, fd, capacity: size })
+    Ok(DmabufSlot { id, dev: Arc::clone(dev), buffer, memory, fd })
 }
 
 #[cfg(unix)]

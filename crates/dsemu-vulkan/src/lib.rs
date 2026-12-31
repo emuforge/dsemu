@@ -345,7 +345,7 @@ impl VulkanRenderer {
     }
 
     /// Renders the final composited layout with `rotation` and `swap_screens` directly into a
-    /// linear 256-byte-stride Linux DMA-BUF for zero-copy hardware encoding.
+    /// linear 256-byte-stride Linux DMA-BUF ring for zero-copy hardware encoding.
     #[cfg(unix)]
     pub fn present_dmabuf_transformed(
         &mut self,
@@ -354,15 +354,35 @@ impl VulkanRenderer {
         rotation: ScreenRotation,
         swap_screens: bool,
     ) -> Result<DmabufFrame, Error> {
+        self.present_dmabuf_ring_transformed(layout, gap, rotation, swap_screens, |_| {})
+    }
+
+    /// Pipelined 3-slot DMA-BUF presentation invoking `wait_slot(id)` (`0` = all slots) before
+    /// overwriting or reallocating a slot so streaming hosts can encode asynchronously.
+    #[cfg(unix)]
+    pub fn present_dmabuf_ring_transformed(
+        &mut self,
+        layout: ScreenLayout,
+        gap: u32,
+        rotation: ScreenRotation,
+        swap_screens: bool,
+        mut wait_slot: impl FnMut(u64),
+    ) -> Result<DmabufFrame, Error> {
         let (out_w, out_h) = self.output_dimensions_transformed(layout, gap, rotation);
         let stride_pixels = out_w.next_multiple_of(64);
         let stride = stride_pixels * 4;
         let needed_bytes = u64::from(stride) * u64::from(out_h);
-        let _ = self.ctx.wait_all();
-        let (target_buf, fd) = self.dmabuf.ensure_buffer(needed_bytes)?;
+        if self.dmabuf.needs_realloc(needed_bytes) {
+            wait_slot(0);
+            let _ = self.ctx.wait_all();
+            self.dmabuf.ensure_ring(needed_bytes)?;
+        } else {
+            wait_slot(self.dmabuf.next_slot_id());
+        }
+        let (id, target_buf, fd) = self.dmabuf.acquire_slot();
         let params = PresentParams { layout, gap, rotation, swap_screens, fxaa: self.config.fxaa };
         let size = self.ctx.present_to_dmabuf(params, target_buf, stride_pixels)?;
-        Ok(DmabufFrame { fd, size, offset: 0, stride })
+        Ok(DmabufFrame { id, fd, size, offset: 0, stride })
     }
 
     /// Waits for GPU idle and releases the exported DMA-BUF target.
