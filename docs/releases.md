@@ -3,6 +3,34 @@
 Versioned release notes for dsemu. Live per-game compatibility results are tracked in the
 [compatibility database](https://emuforge.org/emulators/dsemu/compatibility/), never here.
 
+## 0.1.3
+
+Hardware-accelerated WebAssembly 3D rendering (`DS3D` over WebGPU and WebGL2), a 3-slot async Linux
+DMA-BUF ring for `emuserver` streaming, zero-copy/staged presentation on Android and macOS, Android
+performance hints, and the shared `forge` (`33bd5a5`) mini-frontend pause menu and WebAssembly
+worker runtime.
+
+- **WebAssembly `DS3D` WebGPU/WebGL2 renderer:** added `dsemu-gpu-packet` and `dsemu-gpu.mjs` so
+  `dsemu-wasm` emits compact `DS3D` GPU command packets rendered in browsers via WebGPU or WebGL2
+  (supporting 1x to 8x render scale, texture filtering, FXAA, and all dual-screen layouts) with
+  automatic CPU software fallback.
+- **3-slot async Linux DMA-BUF ring:** upgraded `dsemu-vulkan` and `dsemu` Linux DMA-BUF export to
+  a 3-slot asynchronous ring so `emuserver` encodes frames directly from GPU memory without stalls
+  or readback.
+- **Android and macOS presentation and performance:** added zero-copy/staged picture sharing
+  (`forge-gpu-picture`) on Android and macOS and Android ADPF performance hints.
+- **Shared mini-frontend pause menu (`forge` `33bd5a5`):** standalone builds now use `forge-app`'s
+  shared in-game pause menu localized in 16 languages (matching the OS locale automatically) with
+  DPI-aware landscape and portrait layouts, savestate slot cards with thumbnails, and mouse,
+  keyboard, gamepad, and touch navigation, while preserving cross-platform `forge-state` / `EMUFORG`
+  savestate compatibility.
+- **WebAssembly runtime and `wasmemu` publishing:** bundled `forge`'s shared `emuforge-worker.mjs`
+  runtime alongside the `wasmemu-ui.wasm` overlay and automated `wasmemu` channel publishing
+  (`stable` and `nightly` at `wasmemu.emuforge.org`).
+- **Build checks and documentation:** added `bins` verification to `tools/check.sh`, fixed
+  `dsemu-dev --help` exit behavior and usage text, updated `forge-c` ABI (`0.7`) references, and
+  expanded documentation covering standalone, the emuforge frontend, emuserver, and wasmemu.
+
 ## 0.1.2
 
 The same emulation as 0.1.1. A game streamed from an emuforge server is encoded where the GPU drew it.
