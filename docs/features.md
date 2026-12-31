@@ -9,9 +9,9 @@ emuforge emulators alongside Nintendo DS (NTR) hardware emulation. **State** is 
 
 | Feature | State |
 |---|---|
-| Standalone app, `--core`, libretro core, `forge-c` v0.2 library, and WebAssembly core | started: standalone, libretro + `forge-c` (`apps/dsemu-libretro`), and zero-import Wasm (`apps/dsemu-wasm`) are done; unified single-binary wrapping is planned |
+| Standalone app, `--core`, libretro core, `forge-c` v0.7 library, and WebAssembly core | started: standalone, libretro + `forge-c` (`apps/dsemu-libretro`), and zero-import Wasm (`apps/dsemu-wasm`) with WebGPU/WebGL2 `DS3D` rendering are done; unified single-binary wrapping is planned |
 | Game loading from command line and file picker (`.nds`, `.zip`) without BIOS or firmware dumps | done |
-| Shared `forge-app` menu overlay: pause, savestates, controls, settings, reset, quit | done |
+| Shared `forge-app` mini-frontend pause menu (16 languages matching OS locale, DPI-aware landscape/portrait layouts, savestate slot cards with thumbnails, controls, settings, reset, quit) | done |
 | Window, fullscreen, aspect ratio, integer scaling, VSync, FPS display, screenshots | done |
 | Dual-screen layouts (Vertical, Horizontal, Hybrid Top/Bottom, Top/Bottom only), screen gap, per-game rotation (`0`/`90`/`180`/`270` deg) and swap screens | done |
 | Audio output and volume control (48 kHz stereo) | done |
@@ -25,7 +25,7 @@ emuforge emulators alongside Nintendo DS (NTR) hardware emulation. **State** is 
 | CPU execution backend choice (`Automatic`, `JIT (Fast)`, `Interpreter (Exact)`) | done |
 | Widescreen and disc drive speed | not for this console: fixed 256x192 dual LCDs and solid-state cartridges |
 | Rumble (Slot-2 DS Rumble Pak) | planned |
-| Streaming from a server | done: `dsemu-vulkan` hands a streaming host (`emuserver-session`) each frame as a Linux dmabuf (`forge-c` 0.4 `show_dmabuf`), which it encodes without reading pixels back |
+| Streaming from a server | done: `dsemu-vulkan` hands a streaming host (`emuserver-session`) each frame through a 3-slot async Linux DMA-BUF ring (`forge-c` `show_dmabuf`), which it encodes without reading pixels back |
 
 ## The console's hardware
 

@@ -100,13 +100,21 @@ fn unwrap_state(file: &[u8]) -> Result<&[u8], String> {
     }
 }
 
+fn usage(prog: &str) -> String {
+    format!(
+        "Usage:\n  {prog} run <rom.nds|-> <frames> [dump_regs_frame] [ppm_prefix]\n  {prog} bench <rom.nds|-> <frames>\n  {prog} vk-bench <rom.nds|-> <frames> [scale] [layout] [filter] [fxaa] [ppm_out]\n  {prog} vk-compare <rom.nds|-> <frames> [scale] [ppm_prefix]\n  {prog} jit-compare <rom.nds|-> <frames> [ppm_prefix]\n  {prog} jit-bench <rom.nds|-> <frames> [vk|soft] [scale] [layout] [filter] [fxaa]\n  {prog} state-bench <rom.nds|-> <frames> <state_file> [vk|soft] [jit|interp] [hold-a|none] [ppm_out]"
+    )
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let prog = args.first().map(String::as_str).unwrap_or("dsemu-dev");
+    if matches!(args.get(1).map(String::as_str), Some("-h" | "--help" | "help")) {
+        println!("{}", usage(prog));
+        return;
+    }
     if args.len() < 4 {
-        eprintln!(
-            "Usage:\n  {} run <rom.nds|-> <frames> [dump_regs_frame] [ppm_prefix]\n  {} bench <rom.nds|-> <frames>",
-            args[0], args[0]
-        );
+        eprintln!("{}", usage(prog));
         std::process::exit(1);
     }
 

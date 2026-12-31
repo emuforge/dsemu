@@ -4,7 +4,18 @@ dsemu is a Nintendo DS (NTR) emulator core written in Rust, part of
 [emuforge](https://emuforge.org). It is a port of melonDS (GPL-3.0-or-later) with a 100% safe-Rust
 core (`dsemu-core`), built-in BSD-2-Clause FreeBIOS and generated SPI firmware (no Nintendo BIOS
 or firmware files needed), a GPU-first Vulkan 3D renderer and layered 2D/3D compositor
-(`dsemu-vulkan`), and an optional Cranelift ARM9/ARM7 block recompiler (`dsemu-jit`).
+(`dsemu-vulkan`), a `DS3D` GPU command-packet backend with WebGPU/WebGL2 browser rendering
+(`dsemu-gpu-packet` and `dsemu-wasm`), and an optional Cranelift ARM9/ARM7 block recompiler
+(`dsemu-jit`).
+
+Play dsemu as a standalone app (with `forge-app`'s 16-language mini-frontend pause menu), inside
+the multi-system [emuforge frontend](https://emuforge.org/frontend/) (which fetches
+SHA-256-verified `forge-c` cores on demand and shares saves and savestates with standalone
+builds), through [emuserver](https://emuforge.org/server/) (self-hosted library with browser play,
+Linux DMA-BUF zero-copy server streaming, cross-device save/savestate sync, and app pairing), or
+in a browser with [wasmemu](https://emuforge.org/web/) (`<emuforge-player>` and `wasmemu-pack`
+serving `stable` and `nightly` cores at `wasmemu.emuforge.org` with WebGPU/WebGL2 `DS3D`
+rendering and the `wasmemu-ui.wasm` overlay).
 
 These pages are built from the `docs/` folder of [the repository](https://github.com/emuforge/dsemu)
 at `main`. Per-game test results live in the

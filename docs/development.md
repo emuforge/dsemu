@@ -21,7 +21,7 @@ Homebrew `molten-vk` support native Apple silicon builds.
 cargo build --release
 cargo test --workspace
 tools/check.sh          # full CI suite (run before every push)
-tools/check.sh clippy   # single check: format, clippy, tests, licenses, or markdown
+tools/check.sh clippy   # single check: format, clippy, tests, bins, licenses, or markdown
 ```
 
 ## Workspace layout
@@ -31,7 +31,9 @@ tools/check.sh clippy   # single check: format, clippy, tests, licenses, or mark
   `runtime.rs`).
 - `crates/dsemu-vulkan`: optional Vulkan 3D renderer and layered 2D/3D compositor (`unsafe`
   isolated to `vulkan.rs` and `share.rs`).
-- `apps/dsemu`, `apps/dsemu-libretro` (libretro + `forge-c` v0.2), `apps/dsemu-wasm`,
+- `crates/dsemu-gpu-packet`: `#![forbid(unsafe_code)]` `DS3D` GPU command-packet encoder feeding
+  the WebAssembly WebGPU/WebGL2 renderer (`apps/dsemu-wasm/dsemu-gpu.mjs`).
+- `apps/dsemu`, `apps/dsemu-libretro` (libretro + `forge-c` v0.7), `apps/dsemu-wasm`,
   `apps/dsemu-dev`, and `apps/dsemu-lab`.
 
 ## Running the standalone app, libretro, and WebAssembly

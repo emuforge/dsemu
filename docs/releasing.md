@@ -36,7 +36,7 @@ Published files (with `<prefix>` = `dsemu-<commit>` on `main` or `dsemu` on a st
 | `<prefix>-x86_64-windows-libretro.zip` | Windows x86-64 libretro and `forge-c` core (`dsemu_libretro.dll` + `.info`) |
 | `<prefix>-arm64-android.apk` | Android arm64 app |
 | `<prefix>-arm64-android-libretro.zip` | Android arm64 libretro and `forge-c` core (`dsemu_libretro_android.so` + `.info`) |
-| `<prefix>-wasm32.zip` | WebAssembly core (`dsemu.wasm`, `dsemu.json`, `emuforge-wasm.mjs`, `emuforge-wasm.d.ts`) |
+| `<prefix>-wasm32.zip` | WebAssembly core (`dsemu.wasm`, `dsemu.json`, `emuforge-wasm.mjs`, `emuforge-wasm.d.ts`, `emuforge-gpu.mjs`, `emuforge-gpu.d.ts`, `emuforge-worker.mjs`, `dsemu-gpu.mjs`) |
 | `SHA256SUMS` | SHA-256 checksums of the published files above |
 | `ci-report.json` | per-job CI results and timings (added after publish; not in `SHA256SUMS`) |
 
@@ -85,5 +85,10 @@ Security. iOS `.ipa` bundles are unsigned/ad-hoc for sideloading.
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | pull requests, pushes to `main`, version tags | calls `emuforge/forge`'s `emulator.yml` (format, clippy, tests, docs check, cargo-deny) and `emulator-release.yml` (Linux x86-64/arm64 glibc + musl, macOS arm64 with MoltenVK, iOS arm64 with MoltenVK, Windows x86-64, Android arm64, WebAssembly, and GitHub release publishing) |
-| `report.yml` | completion of `ci.yml` | calls `emuforge/forge`'s `build-report.yml`: attaches `ci-report.json`, posts a Discord build report, and triggers a site/hub refresh |
+| `ci.yml` | pull requests, pushes to `main`, version tags | calls `emuforge/forge`'s `emulator.yml` (format, clippy, tests, bins, docs check, cargo-deny) and `emulator-release.yml` (Linux x86-64/arm64 glibc + musl, macOS arm64 with MoltenVK, iOS arm64 with MoltenVK, Windows x86-64, Android arm64, WebAssembly, and GitHub release publishing) |
+| `report.yml` | completion of `ci.yml` | calls `emuforge/forge`'s `build-report.yml`: attaches `ci-report.json`, posts a Discord build report, and dispatches refreshes of `hub`, `wasmemu` (`stable` and `nightly` cores at `wasmemu.emuforge.org`), and `emuforge.org` |
+
+Published `forge-c` core zips are indexed for on-demand, SHA-256-verified download by the
+[emuforge frontend](https://emuforge.org/frontend/) and [emuserver](https://emuforge.org/server/),
+and the WebAssembly bundle is deployed to [wasmemu](https://emuforge.org/web/) (`wasmemu.emuforge.org`)
+alongside `forge`'s shared `emuforge-worker.mjs` runtime and `wasmemu-ui.wasm` overlay.

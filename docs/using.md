@@ -1,8 +1,25 @@
 # Using dsemu
 
-How to start Nintendo DS games, use the touchscreen and controls, configure layouts and Vulkan /
-JIT settings, manage saves and savestates, and run dsemu across desktop, mobile, libretro,
-`forge-c`, and WebAssembly.
+How to start Nintendo DS games, use the touchscreen, controls, and pause menu, configure layouts
+and Vulkan / WebGPU / JIT settings, manage saves and savestates, and run dsemu standalone or
+across the emuforge ecosystem (emuforge frontend, emuserver, wasmemu, libretro, and `forge-c`).
+
+## Standalone app and the emuforge ecosystem
+
+- **Standalone app (`dsemu`):** runs `.nds` ROMs directly with `forge-app`'s shared mini-frontend
+  in-game pause menu, localized into 16 languages matching the OS locale automatically, with
+  DPI-aware landscape and portrait layouts, savestate slot cards with thumbnails, and full mouse,
+  keyboard, gamepad, and touch navigation.
+- **[emuforge frontend](https://emuforge.org/frontend/):** multi-system app for Linux, macOS,
+  Windows, Android, and iOS that downloads SHA-256-verified `forge-c` cores on demand and shares
+  cartridge saves and savestates with standalone builds.
+- **[emuserver](https://emuforge.org/server/):** self-hosted personal game library server with
+  browser play, Linux DMA-BUF zero-copy server streaming (3-slot async ring), cross-device save
+  and savestate sync, and pairing with the `emuforge` app.
+- **[wasmemu](https://emuforge.org/web/):** embeddable WebAssembly player (`<emuforge-player>`,
+  `wasmemu-pack`) serving dsemu's `stable` and `nightly` cores at `wasmemu.emuforge.org` with
+  WebGPU/WebGL2 `DS3D` hardware rendering, `forge`'s shared `emuforge-worker.mjs` runtime, and the
+  `wasmemu-ui.wasm` overlay.
 
 ## Starting a game
 
@@ -108,13 +125,18 @@ storage on Android/iOS. Use `--data-dir` to override.
   ```sh
   dsemu --install-libretro ~/.config/retroarch/cores
   ```
-- **`forge-c` ABI:** The same dynamic library (`dsemu_libretro`) exports the `emuforge_*` v0.2 C
+- **`forge-c` ABI:** The same dynamic library (`dsemu_libretro`) exports the `emuforge_*` v0.7 C
   API with embedded Nintendo DS controller SVG/layout assets and ROM header identification
-  (title, serial, region, revision).
+  (title, serial, region, revision). The [emuforge frontend](https://emuforge.org/frontend/) and
+  [emuserver](https://emuforge.org/server/) load this core directly and share cartridge saves and
+  savestates with standalone builds.
 - **WebAssembly (`dsemu-wasm`):** Published as `<prefix>-wasm32.zip` (`dsemu.wasm`, `dsemu.json`,
-  `emuforge-wasm.mjs`, `emuforge-wasm.d.ts`, `emuforge-gpu.mjs`, `dsemu-gpu.mjs`) with zero host
-  imports, running the safe-Rust interpreter with optional `DS3D` WebGPU / WebGL2 hardware 3D
-  upscaling (1x..8x, texture filtering, FXAA, dual-screen layouts) and CPU software fallback.
+  `emuforge-wasm.mjs`, `emuforge-wasm.d.ts`, `emuforge-gpu.mjs`, `emuforge-gpu.d.ts`,
+  `emuforge-worker.mjs`, `dsemu-gpu.mjs`) with zero host imports, running the safe-Rust
+  interpreter with `DS3D` WebGPU / WebGL2 hardware 3D upscaling (1x..8x, texture filtering, FXAA,
+  dual-screen layouts) and CPU software fallback. Served on `stable` and `nightly` channels at
+  `wasmemu.emuforge.org` for [wasmemu](https://emuforge.org/web/) (`<emuforge-player>` and
+  `wasmemu-pack`) alongside the `wasmemu-ui.wasm` overlay.
 
 ## Platform notes
 
